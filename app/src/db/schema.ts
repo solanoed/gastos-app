@@ -3,7 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { nowStamp } from '@/lib/format';
 import { uid } from '@/lib/uid';
 
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 export async function migrate(db: SQLiteDatabase) {
   await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
@@ -156,6 +156,15 @@ export async function migrate(db: SQLiteDatabase) {
     `);
     await seedPockets(db);
     version = 3;
+  }
+
+  if (version === 3) {
+    // Saldo en dólares de la tarjeta (solo para mostrar): USD pendiente y TRM, ambos enteros y opcionales.
+    await db.execAsync(`
+      ALTER TABLE pockets ADD COLUMN usd_due INTEGER NULL;
+      ALTER TABLE pockets ADD COLUMN usd_rate INTEGER NULL;
+    `);
+    version = 4;
   }
 
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);

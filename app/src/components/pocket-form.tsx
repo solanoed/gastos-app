@@ -24,6 +24,12 @@ export function PocketForm(props: Props) {
   return props.visible ? <Inner {...props} /> : null;
 }
 
+/** Entero positivo o null ("148", "3.631" -> 3631). */
+function wholeNumber(raw: string): number | null {
+  const n = Number(raw.replace(/[^0-9]/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 type Link = { kind: 'none' } | { kind: 'card'; id: number } | { kind: 'recurring'; id: number };
 
 function initialLink(p?: Pocket | null, i?: PocketFormInitial): Link {
@@ -40,6 +46,8 @@ function Inner({ onClose, pocket, initial }: Props) {
   const [name, setName] = useState(pocket?.name ?? initial?.name ?? '');
   const [goal, setGoal] = useState(pocket?.goal ? String(pocket.goal) : '');
   const [link, setLink] = useState<Link>(initialLink(pocket, initial));
+  const [usdDue, setUsdDue] = useState(pocket?.usd_due ? String(pocket.usd_due) : '');
+  const [usdRate, setUsdRate] = useState(pocket?.usd_rate ? String(pocket.usd_rate) : '');
   const [cards, setCards] = useState<Card[]>([]);
   const [recurring, setRecurring] = useState<Recurring[]>([]);
 
@@ -63,6 +71,8 @@ function Inner({ onClose, pocket, initial }: Props) {
       goal: parseAmount(goal),
       card_id: link.kind === 'card' ? link.id : null,
       recurring_id: link.kind === 'recurring' ? link.id : null,
+      usd_due: link.kind === 'card' ? wholeNumber(usdDue) : null,
+      usd_rate: link.kind === 'card' ? wholeNumber(usdRate) : null,
     });
     bump();
     onClose();
@@ -146,6 +156,20 @@ function Inner({ onClose, pocket, initial }: Props) {
           ))}
         </View>
       </Field>
+      {link.kind === 'card' ? (
+        <>
+          <Field label="Pendiente en dólares (opcional)" hint={wholeNumber(usdDue) ? `USD $${wholeNumber(usdDue)}` : 'Ej: 148'}>
+            <Input value={usdDue} onChangeText={setUsdDue} placeholder="USD $0" keyboardType="number-pad" />
+          </Field>
+          <Field label="TRM (opcional)" hint={wholeNumber(usdRate) ? `${money(wholeNumber(usdRate)!)} por dólar` : 'Ej: 3631'}>
+            <Input value={usdRate} onChangeText={setUsdRate} placeholder="$0" keyboardType="number-pad" />
+          </Field>
+          <Txt variant="small" muted>
+            Solo se muestra como recordatorio con su valor aproximado en pesos. No suma a lo que falta mover: el pago en
+            dólares se registra aparte desde el bolsillo con el que lo pagues.
+          </Txt>
+        </>
+      ) : null}
     </Sheet>
   );
 }

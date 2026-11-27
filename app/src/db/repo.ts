@@ -523,9 +523,19 @@ export function listPurchases(db: DB, cardId?: number) {
 }
 
 /** Total a pagar de tarjetas en un mes (todas o una). */
-export async function cardPaymentsForMonth(db: DB, month: string, cardId?: number) {
-  const purchases = await listPurchases(db, cardId);
-  return purchases.reduce((s, p) => s + paymentInMonth(p, month), 0);
+/** `zeroRateInstallments`: solo compras a varias cuotas sin interés (las que se pueden prepagar sin costo). */
+export type CardPaymentFilter = { zeroRateInstallments?: boolean };
+
+/** Suma de las cuotas de la tarjeta (o de todas) que vencen en el mes: lo que hay que pagar ese mes (el mínimo en pesos). */
+export async function cardPaymentsForMonth(db: DB, month: string, cardId?: number, filter?: CardPaymentFilter) {
+  return (await cardPaymentsForMonths(db, [month], cardId, filter))[0];
+}
+
+/** Igual que cardPaymentsForMonth para varios meses con una sola consulta. */
+export async function cardPaymentsForMonths(db: DB, months: string[], cardId?: number, filter?: CardPaymentFilter) {
+  let purchases = await listPurchases(db, cardId);
+  if (filter?.zeroRateInstallments) purchases = purchases.filter((p) => p.installments > 1 && p.monthly_rate === 0);
+  return months.map((month) => purchases.reduce((s, p) => s + paymentInMonth(p, month), 0));
 }
 
 // ---------- Chat ----------
@@ -577,18 +587,29 @@ export function getPocket(db: DB, id: number) {
 
 export async function savePocket(
   db: DB,
-  p: { id?: number; name: string; goal: number | null; card_id: number | null; recurring_id: number | null },
+  p: {
+    id?: number;
+    name: string;
+    goal: number | null;
+    card_id: number | null;
+    recurring_id: number | null;
+    usd_due?: number | null;
+    usd_rate?: number | null;
+  },
 ) {
+  // El pendiente en USD solo tiene sentido con una tarjeta vinculada.
+  const usdDue = p.card_id ? (p.usd_due ?? null) : null;
+  const usdRate = p.card_id ? (p.usd_rate ?? null) : null;
   if (p.id) {
     await db.runAsync(
-      'UPDATE pockets SET name = ?, goal = ?, card_id = ?, recurring_id = ? WHERE id = ?',
-      p.name, p.goal, p.card_id, p.recurring_id, p.id,
+      'UPDATE pockets SET name = ?, goal = ?, card_id = ?, recurring_id = ?, usd_due = ?, usd_rate = ? WHERE id = ?',
+      p.name, p.goal, p.card_id, p.recurring_id, usdDue, usdRate, p.id,
     );
     return p.id;
   }
   const r = await db.runAsync(
-    'INSERT INTO pockets (uid, name, goal, card_id, recurring_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    uid(), p.name, p.goal, p.card_id, p.recurring_id, nowStamp(),
+    'INSERT INTO pockets (uid, name, goal, card_id, recurring_id, usd_due, usd_rate, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    uid(), p.name, p.goal, p.card_id, p.recurring_id, usdDue, usdRate, nowStamp(),
   );
   return r.lastInsertRowId;
 }
@@ -616,7 +637,15 @@ export type PocketMoveInput = {
   category_id?: number | null;
   /** Al pagar un gasto fijo desde el bolsillo, se marca pagado en el plan de ese mes. */
   markRecurring?: { id: number; month: string; amount: number } | null;
+  /** Al pagar el pendiente en USD de una tarjeta, se limpia `usd_due` del bolsillo de esa tarjeta. */
+  clearUsdPocketId?: number | null;
 };
+
+/**
+ * Concepto con el que empiezan los pagos en dólares de la tarjeta. Esos pagos no cuentan como abono a las cuotas
+ * en pesos (pocketPaymentsBetween los excluye), aunque se hagan desde el bolsillo de la tarjeta.
+ */
+export const USD_PAYMENT_PREFIX = 'Pago USD';
 
 export async function createPocketMove(db: DB, input: PocketMoveInput): Promise<number> {
   let id = 0;
@@ -631,6 +660,9 @@ export async function createPocketMove(db: DB, input: PocketMoveInput): Promise<
     id = r.lastInsertRowId;
     if (input.markRecurring) {
       await setRecurringPaid(db, input.markRecurring.id, input.markRecurring.month, true, input.markRecurring.amount);
+    }
+    if (input.clearUsdPocketId) {
+      await db.runAsync('UPDATE pockets SET usd_due = NULL WHERE id = ?', input.clearUsdPocketId);
     }
   });
   return id;
@@ -663,12 +695,16 @@ export async function accountTotals(db: DB) {
   };
 }
 
-/** Pagos hechos desde un bolsillo entre dos fechas (inclusive), para no sugerir mover lo que ya se pagó. */
+/**
+ * Pagos en pesos hechos desde un bolsillo entre dos fechas (inclusive), para no sugerir mover lo que ya se pagó.
+ * Los pagos en dólares (concepto "Pago USD…") no abonan a las cuotas en pesos.
+ */
 export async function pocketPaymentsBetween(db: DB, pocketId: number, from: string, to: string) {
   const r = await db.getFirstAsync<{ s: number | null }>(
     `SELECT SUM(amount) AS s FROM movements
-     WHERE pocket_id = ? AND type = 'pocket_out' AND settled = 1 AND substr(date, 1, 10) BETWEEN ? AND ?`,
-    pocketId, from, to,
+     WHERE pocket_id = ? AND type = 'pocket_out' AND settled = 1 AND substr(date, 1, 10) BETWEEN ? AND ?
+       AND concept NOT LIKE ?`,
+    pocketId, from, to, `${USD_PAYMENT_PREFIX}%`,
   );
   return r?.s ?? 0;
 }

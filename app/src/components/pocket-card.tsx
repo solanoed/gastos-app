@@ -2,8 +2,8 @@ import { View } from 'react-native';
 
 import type { Pocket } from '@/db/types';
 import { useTheme } from '@/hooks/use-theme';
-import { capitalize, dayLabel, money } from '@/lib/format';
-import type { Obligation, PocketPlan } from '@/lib/pockets';
+import { capitalize, dayLabel, groupThousands, money, monthLabel } from '@/lib/format';
+import { usdPending, type Obligation, type PocketPlan } from '@/lib/pockets';
 
 import { Button, Card, Icon, IconCircle, ProgressBar, Row, Txt } from './ui';
 
@@ -20,11 +20,14 @@ type Props = {
   onPress?: () => void;
   /** Botón "Mover $X" de la sugerencia. */
   onMove?: (amount: number) => void;
+  /** Botón "Pagar USD" cuando hay pendiente en dólares. */
+  onPayUsd?: () => void;
 };
 
-export function PocketCard({ pocket, plan, onPress, onMove }: Props) {
+export function PocketCard({ pocket, plan, onPress, onMove, onPayUsd }: Props) {
   const t = useTheme();
   const ob = plan.obligation;
+  const usd = usdPending(pocket);
   const accent = pocket.card_color ?? t.info;
   const tone = plan.urgent ? t.danger : plan.short ? t.warning : t.primary;
   const toneSoft = plan.urgent ? t.dangerSoft : plan.short ? t.warningSoft : t.primarySoft;
@@ -67,11 +70,16 @@ export function PocketCard({ pocket, plan, onPress, onMove }: Props) {
       {ob ? (
         <View style={{ backgroundColor: toneSoft, borderRadius: 10, padding: 10, gap: 4 }}>
           <Row between>
-            <Txt variant="small" bold color={tone}>
-              {ob.kind === 'card' ? 'Pago de la tarjeta' : ob.name}: {money(ob.remaining)}
+            <Txt variant="small" bold color={tone} style={{ flex: 1 }}>
+              {ob.kind === 'card' ? `Cuotas de ${monthLabel(ob.month, false).toLowerCase()}` : ob.name}: {money(ob.remaining)}
             </Txt>
             <Icon name={plan.short ? 'alert-circle-outline' : 'check-circle-outline'} size={18} color={tone} />
           </Row>
+          {ob.kind === 'card' ? (
+            <Txt variant="caption" color={tone}>
+              Es el mínimo en pesos: la suma de las cuotas de {monthLabel(ob.month, false).toLowerCase()} ({money(ob.amount)}).
+            </Txt>
+          ) : null}
           <Txt variant="caption" color={tone}>
             {capitalize(dueText(ob))}
             {ob.paid ? ` · ya pagaste ${money(ob.paid)} desde aquí` : ''}
@@ -88,6 +96,24 @@ export function PocketCard({ pocket, plan, onPress, onMove }: Props) {
               Cubierto{pocket.balance > ob.remaining ? ` · sobran ${money(pocket.balance - ob.remaining)}` : ''}
             </Txt>
           )}
+          {ob.prepay > 0 ? (
+            <Txt variant="caption" muted>
+              Prepago opcional: {money(ob.prepay)} en cuotas futuras a 0%. No vence ahora y no se cuenta como faltante.
+            </Txt>
+          ) : null}
+        </View>
+      ) : null}
+
+      {usd ? (
+        <View style={{ backgroundColor: t.infoSoft, borderRadius: 10, padding: 10, gap: 4 }}>
+          <Txt variant="small" bold color={t.info}>
+            Pendiente USD ${groupThousands(usd.usd)}
+            {usd.cop != null && usd.rate != null ? ` (≈ ${money(usd.cop)} a TRM ${money(usd.rate)})` : ''}
+          </Txt>
+          <Txt variant="caption" muted>
+            Va aparte de las cuotas en pesos: se paga desde un bolsillo (por ejemplo ahorros) y no suma al faltante.
+          </Txt>
+          {onPayUsd ? <Button small variant="secondary" title="Pagar USD desde un bolsillo" icon="currency-usd" onPress={onPayUsd} /> : null}
         </View>
       ) : null}
     </Card>

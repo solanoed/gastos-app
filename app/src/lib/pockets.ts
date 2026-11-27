@@ -3,7 +3,7 @@
 
 import type { SQLiteDatabase } from 'expo-sqlite';
 
-import { cardPaymentsForMonth, getCard, listCards, listRecurring, pocketPaymentsBetween } from '@/db/repo';
+import { cardPaymentsForMonth, cardPaymentsForMonths, getCard, listCards, listRecurring, pocketPaymentsBetween } from '@/db/repo';
 import type { Pocket } from '@/db/types';
 
 import { addMonths, daysInMonth, parseDateKey, toDateKey, toMonthKey, todayKey } from './format';
@@ -16,11 +16,23 @@ export type Obligation = {
   month: string;
   due: string;
   daysLeft: number;
+  /**
+   * Lo que vence ese mes. En una tarjeta es la suma de las cuotas del mes (cardPaymentsForMonth): el pago mínimo
+   * en pesos, sin las cuotas futuras.
+   */
   amount: number;
   /** Ya pagado desde el bolsillo en este ciclo. */
   paid: number;
   remaining: number;
+  /**
+   * Solo tarjetas: cuotas futuras de compras a 0% (después de `month`). Prepagarlas es opcional,
+   * así que no entra en `remaining` ni en lo que falta mover.
+   */
+  prepay: number;
 };
+
+/** Hasta cuántos meses adelante se buscan cuotas futuras para el prepago opcional. */
+const PREPAY_HORIZON = 72;
 
 export type PocketPlan = {
   obligation: Obligation | null;
@@ -64,9 +76,11 @@ async function cardObligation(db: SQLiteDatabase, pocket: Pocket, today: string)
   for (let i = 0; i < 2; i++) {
     const due = dueDateIn(month, card.pay_day);
     const from = nextDay(dueDateIn(addMonths(month, -1), card.pay_day));
-    const [amount, paid] = await Promise.all([
+    const future = Array.from({ length: PREPAY_HORIZON }, (_, k) => addMonths(month, k + 1));
+    const [amount, paid, prepay] = await Promise.all([
       cardPaymentsForMonth(db, month, card.id),
       pocketPaymentsBetween(db, pocket.id, from, due),
+      cardPaymentsForMonths(db, future, card.id, { zeroRateInstallments: true }),
     ]);
     ob = {
       kind: 'card',
@@ -78,6 +92,7 @@ async function cardObligation(db: SQLiteDatabase, pocket: Pocket, today: string)
       amount: Math.round(amount),
       paid,
       remaining: Math.max(0, Math.round(amount) - paid),
+      prepay: Math.round(prepay.reduce((a, b) => a + b, 0)),
     };
     if (ob.remaining > 0) break;
     month = addMonths(month, 1);
@@ -106,6 +121,7 @@ async function recurringObligation(db: SQLiteDatabase, pocket: Pocket, today: st
       amount: r.amount,
       paid: 0,
       remaining: r.amount,
+      prepay: 0,
     };
   }
   return null;
@@ -120,6 +136,13 @@ export async function pocketObligation(
   if (pocket.card_id) return cardObligation(db, pocket, today);
   if (pocket.recurring_id) return recurringObligation(db, pocket, today, allowOverdue);
   return null;
+}
+
+/** Pendiente en dólares del bolsillo de una tarjeta y su equivalente en pesos. Solo para mostrar. */
+export function usdPending(pocket: Pocket): { usd: number; rate: number | null; cop: number | null } | null {
+  if (!pocket.card_id || !pocket.usd_due || pocket.usd_due <= 0) return null;
+  const rate = pocket.usd_rate && pocket.usd_rate > 0 ? pocket.usd_rate : null;
+  return { usd: pocket.usd_due, rate, cop: rate ? pocket.usd_due * rate : null };
 }
 
 export function planFor(pocket: Pocket, obligation: Obligation | null): PocketPlan {
@@ -141,7 +164,7 @@ export async function pocketPlans(db: SQLiteDatabase, pockets: Pocket[], today =
 
 function pseudoPocket(fields: Partial<Pocket>): Pocket {
   return {
-    id: -1, uid: '', name: '', goal: null, card_id: null, recurring_id: null, archived: 0, created_at: '',
+    id: -1, uid: '', name: '', goal: null, card_id: null, recurring_id: null, usd_due: null, usd_rate: null, archived: 0, created_at: '',
     balance: 0, card_name: null, card_color: null, recurring_name: null, ...fields,
   };
 }

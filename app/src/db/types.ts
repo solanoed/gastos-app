@@ -144,6 +144,9 @@ export type Pocket = {
   goal: number | null;
   card_id: number | null;
   recurring_id: number | null;
+  /** Pendiente en dólares de la tarjeta vinculada y TRM para mostrar el equivalente. Solo visualización. */
+  usd_due: number | null;
+  usd_rate: number | null;
   archived: number;
   created_at: string;
   // calculados

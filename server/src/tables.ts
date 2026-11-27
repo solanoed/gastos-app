@@ -134,6 +134,8 @@ export const TABLES: TableSpec[] = [
       ['goal', 'bigint'],
       ['card_id', 'integer'],
       ['recurring_id', 'integer'],
+      ['usd_due', 'bigint'],
+      ['usd_rate', 'bigint'],
       ['archived', 'integer'],
       ['created_at', 'text'],
     ],

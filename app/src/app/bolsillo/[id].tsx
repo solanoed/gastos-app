@@ -6,9 +6,9 @@ import { PocketCard } from '@/components/pocket-card';
 import { PocketForm } from '@/components/pocket-form';
 import { PocketMoveSheet, type PocketMoveInitial } from '@/components/pocket-move';
 import { Button, Card, Empty, IconButton, Row, Screen, SectionTitle, Txt } from '@/components/ui';
-import { getPocket, listMovements } from '@/db/repo';
+import { getPocket, listMovements, listPockets, USD_PAYMENT_PREFIX } from '@/db/repo';
 import { useData } from '@/hooks/use-data';
-import { pocketObligation, planFor } from '@/lib/pockets';
+import { pocketObligation, planFor, usdPending } from '@/lib/pockets';
 
 export default function BolsilloDetalle() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -19,9 +19,15 @@ export default function BolsilloDetalle() {
 
   const { data } = useData(async (db) => {
     const pocket = await getPocket(db, pocketId);
-    if (!pocket) return { pocket: null, plan: null, movements: [] };
-    const [obligation, movements] = await Promise.all([pocketObligation(db, pocket), listMovements(db, { pocketId })]);
-    return { pocket, plan: planFor(pocket, obligation), movements };
+    if (!pocket) return { pocket: null, plan: null, movements: [], usdFrom: null };
+    const [obligation, movements, all] = await Promise.all([
+      pocketObligation(db, pocket),
+      listMovements(db, { pocketId }),
+      listPockets(db),
+    ]);
+    // El pago en dólares sale por defecto del primer bolsillo sin obligación (ahorros).
+    const usdFrom = all.find((p) => !p.card_id && !p.recurring_id)?.id ?? pocket.id;
+    return { pocket, plan: planFor(pocket, obligation), movements, usdFrom };
   }, [pocketId]);
 
   useLayoutEffect(() => {
@@ -32,7 +38,7 @@ export default function BolsilloDetalle() {
   }, [navigation, data?.pocket?.name]);
 
   if (!data) return <Screen>{null}</Screen>;
-  const { pocket, plan, movements } = data;
+  const { pocket, plan, movements, usdFrom } = data;
   if (!pocket || !plan) {
     return (
       <Screen>
@@ -46,7 +52,23 @@ export default function BolsilloDetalle() {
 
   return (
     <Screen>
-      <PocketCard pocket={pocket} plan={plan} onMove={(amount) => open({ mode: 'in', amount })} />
+      <PocketCard
+        pocket={pocket}
+        plan={plan}
+        onMove={(amount) => open({ mode: 'in', amount })}
+        onPayUsd={() =>
+          setMove({
+            open: true,
+            initial: {
+              mode: 'pay',
+              pocketId: usdFrom,
+              amount: usdPending(pocket)?.cop ?? null,
+              concept: `${USD_PAYMENT_PREFIX} ${pocket.card_name ?? pocket.name}`,
+              usdOfPocketId: pocket.id,
+            },
+          })
+        }
+      />
 
       <Row>
         <Button title="Meter" icon="arrow-down-bold" onPress={() => open({ mode: 'in' })} style={{ flex: 1 }} />

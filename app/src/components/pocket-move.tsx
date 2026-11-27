@@ -2,7 +2,7 @@ import { useSQLiteContext } from 'expo-sqlite';
 import { useEffect, useState } from 'react';
 import { Alert } from 'react-native';
 
-import { createPocketMove, deleteMovement, getMovement, listPockets, updatePocketMove } from '@/db/repo';
+import { createPocketMove, deleteMovement, getMovement, listPockets, updatePocketMove, USD_PAYMENT_PREFIX } from '@/db/repo';
 import type { Pocket } from '@/db/types';
 import { useBump } from '@/hooks/use-data';
 import { money, parseAmount, todayKey, yesterdayKey } from '@/lib/format';
@@ -19,6 +19,8 @@ export type PocketMoveInitial = {
   concept?: string;
   /** Obligación a pagar (modo 'pay'): se usa su nombre como concepto y, si es gasto fijo, se marca pagado. */
   obligation?: Obligation | null;
+  /** Pago del pendiente en USD de la tarjeta de este bolsillo: al guardar se limpia su `usd_due`. */
+  usdOfPocketId?: number | null;
 };
 
 const MODES: { value: PocketMoveMode; label: string }[] = [
@@ -80,6 +82,8 @@ function Inner({ onClose, movementId, initial }: Props) {
   const amount = parseAmount(amountText);
   const pocket = pockets.find((p) => p.id === pocketId) ?? null;
   const ob = initial?.obligation ?? null;
+  // Pago en dólares: el concepto conserva el prefijo para que no abone a las cuotas en pesos.
+  const usdPay = !!initial?.usdOfPocketId && concept.trim().toLowerCase().startsWith(USD_PAYMENT_PREFIX.toLowerCase());
 
   async function save() {
     if (!pocket) return Alert.alert('Falta el bolsillo', 'Elige a qué bolsillo va la plata.');
@@ -103,6 +107,7 @@ function Inner({ onClose, movementId, initial }: Props) {
         date,
         external: mode === 'pay' || (mode === 'in' && opening),
         markRecurring: mode === 'pay' && ob?.kind === 'recurring' && !movementId ? { id: ob.refId, month: ob.month, amount } : null,
+        clearUsdPocketId: mode === 'pay' && usdPay && !movementId ? (initial?.usdOfPocketId ?? null) : null,
       };
       if (movementId) await updatePocketMove(db, movementId, input);
       else await createPocketMove(db, input);
@@ -183,6 +188,12 @@ function Inner({ onClose, movementId, initial }: Props) {
 
       {mode === 'in' ? (
         <Chip label="Es saldo inicial (ya estaba en el bolsillo)" icon="flag-outline" selected={opening} onPress={() => setOpening(!opening)} />
+      ) : null}
+      {mode === 'pay' && usdPay && !movementId ? (
+        <Txt variant="small" muted>
+          Pago en dólares: no abona a las cuotas en pesos y el pendiente USD de la tarjeta queda en cero. Ajusta el valor
+          a lo que realmente te debitaron en pesos.
+        </Txt>
       ) : null}
       {mode === 'pay' && ob?.kind === 'recurring' && !movementId ? (
         <Txt variant="small" muted>

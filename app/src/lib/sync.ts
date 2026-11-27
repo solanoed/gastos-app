@@ -23,7 +23,7 @@ const TABLES: Record<string, string[]> = {
   ],
   recurring: ['id', 'uid', 'kind', 'name', 'amount', 'day', 'goal', 'saved_initial', 'active', 'sort'],
   recurring_marks: ['recurring_id', 'month', 'paid', 'amount'],
-  pockets: ['id', 'uid', 'name', 'goal', 'card_id', 'recurring_id', 'archived', 'created_at'],
+  pockets: ['id', 'uid', 'name', 'goal', 'card_id', 'recurring_id', 'usd_due', 'usd_rate', 'archived', 'created_at'],
   movements: [
     'id', 'uid', 'type', 'amount', 'category_id', 'concept', 'person_id', 'date',
     'settled', 'settled_at', 'card_purchase_id', 'pocket_id', 'created_at', 'updated_at',

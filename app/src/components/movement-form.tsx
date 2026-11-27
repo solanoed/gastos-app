@@ -6,21 +6,25 @@ import { Alert, Pressable, View } from 'react-native';
 
 import {
   createMovement,
+  createPocketMove,
   deleteMovement,
   getMovement,
   listAttachments,
   listCards,
   listCategories,
   listPeople,
+  listPockets,
   updateMovement,
 } from '@/db/repo';
-import type { Attachment, Card, Category, MovementType, Person } from '@/db/types';
+import type { Attachment, Card, Category, MovementType, Person, Pocket } from '@/db/types';
 import { useBump } from '@/hooks/use-data';
 import { useTheme } from '@/hooks/use-theme';
 import { eaToMonthly, firstPaymentMonth, installmentAmount } from '@/lib/finance';
 import { pickContact } from '@/lib/contacts';
 import { money, monthLabel, parseAmount, todayKey, yesterdayKey } from '@/lib/format';
 import { Spacing } from '@/constants/theme';
+
+import { suggestedPocket } from './designate-sheet';
 
 import { Button, Chip, Field, Icon, Input, Row, Segmented, Sheet, Txt } from './ui';
 
@@ -60,6 +64,8 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
   const [categories, setCategories] = useState<Category[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
   const [people, setPeople] = useState<Person[]>([]);
+  const [pockets, setPockets] = useState<Pocket[]>([]);
+  const [designateId, setDesignateId] = useState<number | null>(null);
 
   const [type, setType] = useState<MovementType>('expense');
   const [amountText, setAmountText] = useState('');
@@ -82,11 +88,13 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
     if (!visible) return;
     let alive = true;
     (async () => {
-      const [cats, cs, ps] = await Promise.all([listCategories(db), listCards(db), listPeople(db)]);
+      const [cats, cs, ps, pks] = await Promise.all([listCategories(db), listCards(db), listPeople(db), listPockets(db)]);
       if (!alive) return;
       setCategories(cats);
       setCards(cs);
       setPeople(ps);
+      setPockets(pks);
+      setDesignateId(null);
       setRemoved([]);
       setNewImages([]);
       setPersonPhone(null);
@@ -142,6 +150,12 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
     return { cuota, total: cuota * installments, first };
   }, [payWithCard, card, amount, installments, override, date]);
 
+  const designateSuggestion = suggestedPocket(pockets, {
+    amount: amount ?? 0,
+    label: concept || categories.find((c) => c.id === categoryId)?.name || '',
+    card_id: payWithCard ? cardId : null,
+  });
+
   async function pickImages(fromCamera: boolean) {
     const perm = fromCamera
       ? await ImagePicker.requestCameraPermissionsAsync()
@@ -180,6 +194,18 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         id = movementId;
       } else {
         id = await createMovement(db, input);
+        const target = type === 'expense' ? pockets.find((p) => p.id === designateId) : null;
+        if (target) {
+          const label = concept.trim() || categories.find((c) => c.id === categoryId)?.name || '';
+          await createPocketMove(db, {
+            pocket_id: target.id,
+            type: 'pocket_in',
+            amount,
+            concept: label ? `Designado: ${label}` : 'Designado',
+            date: todayKey(),
+            external: false,
+          });
+        }
       }
       bump();
       const cat = categories.find((c) => c.id === categoryId);
@@ -335,6 +361,27 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
                 ) : null}
               </View>
             )
+          ) : null}
+        </Field>
+      ) : null}
+
+      {type === 'expense' && !movementId && pockets.length ? (
+        <Field label="Designar el mismo valor a un bolsillo (opcional)">
+          <Row style={{ flexWrap: 'wrap' }}>
+            {pockets.map((p) => (
+              <Chip
+                key={p.id}
+                label={p.name}
+                icon="piggy-bank-outline"
+                selected={designateId === p.id}
+                onPress={() => setDesignateId(designateId === p.id ? null : p.id)}
+              />
+            ))}
+          </Row>
+          {designateSuggestion && designateId === null ? (
+            <Txt variant="small" muted>
+              ¿Lo apartas en {designateSuggestion.name}? Tócalo y al guardar se pasa {amount ? money(amount) : 'el valor'} al bolsillo.
+            </Txt>
           ) : null}
         </Field>
       ) : null}

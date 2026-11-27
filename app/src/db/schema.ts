@@ -3,7 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { nowStamp } from '@/lib/format';
 import { uid } from '@/lib/uid';
 
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export async function migrate(db: SQLiteDatabase) {
   await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
@@ -138,6 +138,26 @@ export async function migrate(db: SQLiteDatabase) {
     version = 2;
   }
 
+  if (version === 2) {
+    // Bolsillos: el saldo de cada uno sale de sumar sus movimientos (pocket_in / pocket_out).
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS pockets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        goal INTEGER NULL,
+        card_id INTEGER NULL REFERENCES cards(id),
+        recurring_id INTEGER NULL REFERENCES recurring(id),
+        archived INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      ALTER TABLE movements ADD COLUMN pocket_id INTEGER NULL REFERENCES pockets(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_movements_pocket ON movements(pocket_id);
+    `);
+    await seedPockets(db);
+    version = 3;
+  }
+
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }
 
@@ -170,6 +190,34 @@ async function seedCategories(db: SQLiteDatabase) {
     await db.runAsync(
       'INSERT INTO categories (uid, name, icon, color, kind, aliases, sort, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       uid(), name, icon, color, kind, aliases, sort++, now,
+    );
+  }
+}
+
+/** Saldos de los bolsillos en Bancolombia (ahorros *9881) al empezar a usarlos en la app. */
+const POCKET_SEED: { name: string; opening: number; goal: number | null; cardLike?: string }[] = [
+  { name: 'TC', opening: 3_050_740, goal: null, cardLike: '%master%' },
+  { name: 'ahorros', opening: 1_051_000, goal: 20_000_000 },
+];
+const POCKET_SEED_DATE = '2026-11-27';
+
+export async function seedPockets(db: SQLiteDatabase) {
+  const now = nowStamp();
+  for (const p of POCKET_SEED) {
+    const exists = await db.getFirstAsync<{ id: number }>('SELECT id FROM pockets WHERE name = ? COLLATE NOCASE', p.name);
+    if (exists) continue;
+    const card = p.cardLike
+      ? await db.getFirstAsync<{ id: number }>('SELECT id FROM cards WHERE archived = 0 AND name LIKE ? ORDER BY id LIMIT 1', p.cardLike)
+      : null;
+    const r = await db.runAsync(
+      'INSERT INTO pockets (uid, name, goal, card_id, created_at) VALUES (?, ?, ?, ?, ?)',
+      uid(), p.name, p.goal, card?.id ?? null, now,
+    );
+    // settled = 1: la plata ya estaba en el bolsillo, no sale del saldo libre.
+    await db.runAsync(
+      `INSERT INTO movements (uid, type, amount, concept, date, settled, settled_at, pocket_id, created_at, updated_at)
+       VALUES (?, 'pocket_in', ?, 'Saldo inicial', ?, 1, ?, ?, ?, ?)`,
+      uid(), p.opening, POCKET_SEED_DATE, now, r.lastInsertRowId, now, now,
     );
   }
 }

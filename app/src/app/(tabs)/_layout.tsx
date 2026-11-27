@@ -29,6 +29,7 @@ export default function TabsLayout() {
       <Tabs.Screen name="chat" options={{ title: 'Chat', tabBarIcon: tabIcon('message-text') }} />
       <Tabs.Screen name="historial" options={{ title: 'Historial', tabBarIcon: tabIcon('format-list-bulleted') }} />
       <Tabs.Screen name="plan" options={{ title: 'Mi plan', tabBarIcon: tabIcon('calendar-month') }} />
+      <Tabs.Screen name="bolsillos" options={{ title: 'Bolsillos', tabBarIcon: tabIcon('piggy-bank') }} />
       <Tabs.Screen name="personas" options={{ title: 'Personas', tabBarIcon: tabIcon('account-group') }} />
       <Tabs.Screen name="tarjetas" options={{ title: 'Tarjetas', tabBarIcon: tabIcon('credit-card-multiple') }} />
     </Tabs>

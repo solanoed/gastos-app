@@ -8,6 +8,7 @@ import {
   cardPaymentsForMonth,
   debtBalances,
   listCards,
+  listPockets,
   listRecurring,
   monthlyExpenseSeries,
   monthTotals,
@@ -16,7 +17,9 @@ import {
 import { useData } from '@/hooks/use-data';
 import { useInboxCount } from '@/hooks/use-inbox-count';
 import { useTheme } from '@/hooks/use-theme';
+import { monthAvailable } from '@/lib/finance';
 import { addMonths, currentMonth, daysInMonth, money, moneyShort, monthLabel, monthShort } from '@/lib/format';
+import { pocketPlans } from '@/lib/pockets';
 
 export default function Dashboard() {
   const t = useTheme();
@@ -50,7 +53,7 @@ export default function Dashboard() {
   const { data } = useData(
     async (db) => {
       const from = addMonths(month, -5);
-      const [totals, byCat, recurring, cardPay, debts, series, cards] = await Promise.all([
+      const [totals, byCat, recurring, cardPay, debts, series, cards, pockets] = await Promise.all([
         monthTotals(db, month),
         spendingByCategory(db, month),
         listRecurring(db, month),
@@ -58,23 +61,25 @@ export default function Dashboard() {
         debtBalances(db),
         monthlyExpenseSeries(db, from, month),
         listCards(db),
+        listPockets(db),
       ]);
+      const pocketAlerts = (await pocketPlans(db, pockets)).filter((x) => x.plan.short);
       const cardsDue = await Promise.all(cards.map(async (c) => ({ card: c, amount: await cardPaymentsForMonth(db, month, c.id) })));
-      return { totals, byCat, recurring, cardPay, debts, series, from, cardsDue };
+      return { totals, byCat, recurring, cardPay, debts, series, from, cardsDue, pocketAlerts };
     },
     [month],
   );
 
   if (!data) return <Screen>{null}</Screen>;
 
-  const { totals, byCat, recurring, cardPay, debts, series, from, cardsDue } = data;
+  const { totals, byCat, recurring, cardPay, debts, series, from, cardsDue, pocketAlerts } = data;
   const incomePlan = recurring.filter((r) => r.kind === 'income').reduce((s, r) => s + r.amount, 0);
   const fixed = recurring.filter((r) => r.kind === 'fixed');
   const savings = recurring.filter((r) => r.kind === 'saving');
   const fixedTotal = fixed.reduce((s, r) => s + r.amount, 0);
   const savingTotal = savings.reduce((s, r) => s + r.amount, 0);
   const income = incomePlan + totals.income;
-  const available = income - fixedTotal - savingTotal - cardPay;
+  const available = monthAvailable({ income, fixed: fixedTotal, saving: savingTotal, cardPay, pocketNetFree: totals.pocketNetFree });
   const spent = totals.expenseCash;
   const remaining = available - spent;
 
@@ -140,6 +145,28 @@ export default function Dashboard() {
         <StatTile label="Ahorro" value={moneyShort(savingTotal)} color={t.info} />
         <StatTile label="Cuotas tarjeta" value={moneyShort(cardPay)} sub={totals.expenseCard ? `Compras: ${moneyShort(totals.expenseCard)}` : undefined} />
       </Row>
+
+      {isCurrent && pocketAlerts.length > 0 ? (
+        <>
+          <SectionTitle title="Bolsillos" action="Ver bolsillos" onAction={() => router.push('/bolsillos')} />
+          <Card>
+            {pocketAlerts.map(({ pocket, plan }) => (
+              <Pressable key={pocket.id} onPress={() => router.push({ pathname: '/bolsillo/[id]', params: { id: String(pocket.id) } })}>
+                <Row between>
+                  <Row style={{ flex: 1 }}>
+                    <Icon name="piggy-bank-outline" size={18} color={plan.urgent ? t.danger : t.warning} />
+                    <Txt style={{ flex: 1 }}>
+                      Mueve {money(plan.toMove)} a {pocket.name}
+                      {plan.obligation ? <Txt muted> · {plan.obligation.daysLeft <= 0 ? 'vence ya' : `vence en ${plan.obligation.daysLeft} d`}</Txt> : null}
+                    </Txt>
+                  </Row>
+                  <Icon name="chevron-right" size={18} color={t.textSecondary} />
+                </Row>
+              </Pressable>
+            ))}
+          </Card>
+        </>
+      ) : null}
 
       {(pendingFixed.length > 0 || cardsDue.some((c) => c.amount > 0)) && (
         <>

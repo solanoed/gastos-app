@@ -1,4 +1,4 @@
-export type MovementType = 'expense' | 'income' | 'lent' | 'borrowed';
+export type MovementType = 'expense' | 'income' | 'lent' | 'borrowed' | 'pocket_in' | 'pocket_out';
 export type CategoryKind = 'expense' | 'income';
 export type RecurringKind = 'income' | 'fixed' | 'saving';
 
@@ -7,7 +7,15 @@ export const MOVEMENT_TYPE_LABEL: Record<MovementType, string> = {
   income: 'Ingreso',
   lent: 'Me deben',
   borrowed: 'Yo debo',
+  pocket_in: 'A bolsillo',
+  pocket_out: 'Desde bolsillo',
 };
+
+export const POCKET_TYPES: MovementType[] = ['pocket_in', 'pocket_out'];
+
+export function isPocketType(t: MovementType): t is 'pocket_in' | 'pocket_out' {
+  return t === 'pocket_in' || t === 'pocket_out';
+}
 
 export type Category = {
   id: number;
@@ -34,8 +42,14 @@ export type Movement = {
   date: string;
   settled: number;
   card_purchase_id: number | null;
+  /**
+   * Bolsillo de un pocket_in / pocket_out. En esos movimientos `settled = 1` marca que la contraparte es externa a la cuenta:
+   * saldo inicial (pocket_in) o pago de una obligación (pocket_out). No tocan el saldo libre.
+   */
+  pocket_id: number | null;
   created_at: string;
   // joins
+  pocket_name: string | null;
   cat_name: string | null;
   cat_icon: string | null;
   cat_color: string | null;
@@ -121,4 +135,20 @@ export type MovementInput = {
   newImages?: string[];
   /** Compra con tarjeta a cuotas. */
   card?: { card_id: number; installments: number; installment_override?: number | null } | null;
+};
+
+export type Pocket = {
+  id: number;
+  uid: string;
+  name: string;
+  goal: number | null;
+  card_id: number | null;
+  recurring_id: number | null;
+  archived: number;
+  created_at: string;
+  // calculados
+  balance: number;
+  card_name: string | null;
+  card_color: string | null;
+  recurring_name: string | null;
 };

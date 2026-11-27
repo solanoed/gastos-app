@@ -10,10 +10,13 @@ export function MovementRow({ m, onPress }: { m: Movement; onPress?: () => void 
   const t = useTheme();
   const isIncome = m.type === 'income';
   const isDebt = m.type === 'lent' || m.type === 'borrowed';
+  const isPocket = m.type === 'pocket_in' || m.type === 'pocket_out';
 
-  const title = isDebt
-    ? `${m.type === 'lent' ? 'Me debe' : 'Le debo a'} ${m.person_name ?? '¿?'}`
-    : m.cat_name ?? 'Sin categoría';
+  const title = isPocket
+    ? `${m.type === 'pocket_in' ? 'A bolsillo' : m.settled ? 'Pago desde' : 'Desde'} ${m.pocket_name ?? '¿?'}`
+    : isDebt
+      ? `${m.type === 'lent' ? 'Me debe' : 'Le debo a'} ${m.person_name ?? '¿?'}`
+      : m.cat_name ?? 'Sin categoría';
   // Primero el medio de pago (chip con el color de la tarjeta) y después el comentario.
   const subtitle = [isDebt ? m.cat_name : null, m.concept || null].filter(Boolean).join(' · ');
   const cardColor = m.card_color ?? t.textSecondary;
@@ -21,9 +24,11 @@ export function MovementRow({ m, onPress }: { m: Movement; onPress?: () => void 
     ? `${m.card_name}${m.installments && m.installments > 1 ? ` · ${m.installments} cuotas` : ''}`
     : null;
 
-  const amountColor = isIncome ? t.primary : m.type === 'lent' ? t.info : m.type === 'borrowed' ? t.warning : t.text;
-  const icon = isDebt ? (m.type === 'lent' ? 'account-arrow-left' : 'account-arrow-right') : m.cat_icon ?? 'help-circle';
-  const color = isDebt ? (m.type === 'lent' ? t.info : t.warning) : m.cat_color ?? '#94A3B8';
+  const amountColor = isIncome ? t.primary : m.type === 'lent' || isPocket ? t.info : m.type === 'borrowed' ? t.warning : t.text;
+  const icon = isPocket
+    ? m.type === 'pocket_in' ? 'piggy-bank' : m.settled ? 'cash-check' : 'piggy-bank-outline'
+    : isDebt ? (m.type === 'lent' ? 'account-arrow-left' : 'account-arrow-right') : m.cat_icon ?? 'help-circle';
+  const color = isPocket ? t.info : isDebt ? (m.type === 'lent' ? t.info : t.warning) : m.cat_color ?? '#94A3B8';
 
   return (
     <Pressable onPress={onPress} style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}>
@@ -66,7 +71,7 @@ export function MovementRow({ m, onPress }: { m: Movement; onPress?: () => void 
         </View>
         <View style={{ alignItems: 'flex-end' }}>
           <Txt bold color={amountColor} style={{ fontVariant: ['tabular-nums'] }}>
-            {isIncome ? '+' : ''}
+            {isIncome ? '+' : m.type === 'pocket_in' ? '→ ' : m.type === 'pocket_out' ? '← ' : ''}
             {money(m.amount)}
           </Txt>
           <Row gap={4}>

@@ -17,6 +17,8 @@ const TYPE_FILTERS: { value: MovementType; label: string; icon: string }[] = [
   { value: 'income', label: 'Ingresos', icon: 'arrow-down' },
   { value: 'lent', label: 'Me deben', icon: 'account-arrow-left' },
   { value: 'borrowed', label: 'Debo', icon: 'account-arrow-right' },
+  { value: 'pocket_in', label: 'A bolsillo', icon: 'piggy-bank' },
+  { value: 'pocket_out', label: 'Desde bolsillo', icon: 'piggy-bank-outline' },
 ];
 
 export default function Historial() {

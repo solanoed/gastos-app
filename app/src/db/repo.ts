@@ -16,6 +16,7 @@ import type {
   MovementInput,
   MovementType,
   Person,
+  Pocket,
   Recurring,
   RecurringKind,
 } from './types';
@@ -149,9 +150,11 @@ const MOVEMENT_SELECT = `
   SELECT m.*, c.name AS cat_name, c.icon AS cat_icon, c.color AS cat_color,
          p.name AS person_name, cp.card_id AS card_id, k.name AS card_name, k.color AS card_color,
          cp.installments AS installments, cp.installment_override AS installment_override,
+         pk.name AS pocket_name,
          (SELECT COUNT(*) FROM attachments a WHERE a.movement_id = m.id) AS attachment_count
   FROM movements m
   LEFT JOIN categories c ON c.id = m.category_id
+  LEFT JOIN pockets pk ON pk.id = m.pocket_id
   LEFT JOIN people p ON p.id = m.person_id
   LEFT JOIN card_purchases cp ON cp.id = m.card_purchase_id
   LEFT JOIN cards k ON k.id = cp.card_id`;
@@ -162,6 +165,7 @@ export type MovementFilter = {
   type?: MovementType | null;
   personId?: number | null;
   cardId?: number | null;
+  pocketId?: number | null;
   search?: string;
   limit?: number;
 };
@@ -189,10 +193,14 @@ export function listMovements(db: DB, f: MovementFilter = {}) {
     where.push('cp.card_id = ?');
     params.push(f.cardId);
   }
+  if (f.pocketId) {
+    where.push('m.pocket_id = ?');
+    params.push(f.pocketId);
+  }
   if (f.search?.trim()) {
-    where.push('(m.concept LIKE ? OR c.name LIKE ? OR p.name LIKE ?)');
+    where.push('(m.concept LIKE ? OR c.name LIKE ? OR p.name LIKE ? OR pk.name LIKE ?)');
     const q = `%${f.search.trim()}%`;
-    params.push(q, q, q);
+    params.push(q, q, q, q);
   }
   const sql = `${MOVEMENT_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY m.date DESC, m.id DESC LIMIT ${f.limit ?? 500}`;
@@ -341,15 +349,22 @@ export async function monthTotals(db: DB, month: string) {
     expense_cash: number | null;
     expense_card: number | null;
     lent: number | null;
+    pocket_net: number | null;
+    pocket_net_free: number | null;
     count: number;
   }>(
     `SELECT
-       SUM(CASE WHEN type = 'income' THEN amount END) AS income,
-       SUM(CASE WHEN type = 'expense' AND card_purchase_id IS NULL THEN amount END) AS expense_cash,
-       SUM(CASE WHEN type = 'expense' AND card_purchase_id IS NOT NULL THEN amount END) AS expense_card,
-       SUM(CASE WHEN type = 'lent' THEN amount END) AS lent,
+       SUM(CASE WHEN m.type = 'income' THEN m.amount END) AS income,
+       SUM(CASE WHEN m.type = 'expense' AND m.card_purchase_id IS NULL THEN m.amount END) AS expense_cash,
+       SUM(CASE WHEN m.type = 'expense' AND m.card_purchase_id IS NOT NULL THEN m.amount END) AS expense_card,
+       SUM(CASE WHEN m.type = 'lent' THEN m.amount END) AS lent,
+       SUM(CASE WHEN m.settled = 0 AND m.type = 'pocket_in' THEN m.amount
+                WHEN m.settled = 0 AND m.type = 'pocket_out' THEN -m.amount END) AS pocket_net,
+       SUM(CASE WHEN m.settled = 0 AND pk.card_id IS NULL AND pk.recurring_id IS NULL AND m.type = 'pocket_in' THEN m.amount
+                WHEN m.settled = 0 AND pk.card_id IS NULL AND pk.recurring_id IS NULL AND m.type = 'pocket_out' THEN -m.amount END) AS pocket_net_free,
        COUNT(*) AS count
-     FROM movements WHERE substr(date, 1, 7) = ?`,
+     FROM movements m LEFT JOIN pockets pk ON pk.id = m.pocket_id
+     WHERE substr(m.date, 1, 7) = ?`,
     month,
   );
   return {
@@ -357,6 +372,10 @@ export async function monthTotals(db: DB, month: string) {
     expenseCash: r?.expense_cash ?? 0,
     expenseCard: r?.expense_card ?? 0,
     lent: r?.lent ?? 0,
+    /** Neto movido de la cuenta a bolsillos en el mes (sin saldos iniciales ni pagos desde bolsillo). */
+    pocketNet: r?.pocket_net ?? 0,
+    /** Lo mismo, solo bolsillos sin obligación vinculada (esa plata ya no está para el día a día). */
+    pocketNetFree: r?.pocket_net_free ?? 0,
     count: r?.count ?? 0,
   };
 }
@@ -536,4 +555,120 @@ export async function updateChat(db: DB, id: number, text: string) {
 
 export async function clearChat(db: DB) {
   await db.runAsync('DELETE FROM chat_messages');
+}
+
+// ---------- Bolsillos ----------
+
+const POCKET_SELECT = `
+  SELECT pk.*, k.name AS card_name, k.color AS card_color, r.name AS recurring_name,
+         COALESCE((SELECT SUM(CASE WHEN m.type = 'pocket_in' THEN m.amount ELSE -m.amount END)
+                   FROM movements m WHERE m.pocket_id = pk.id AND m.type IN ('pocket_in', 'pocket_out')), 0) AS balance
+  FROM pockets pk
+  LEFT JOIN cards k ON k.id = pk.card_id
+  LEFT JOIN recurring r ON r.id = pk.recurring_id`;
+
+export function listPockets(db: DB, includeArchived = false) {
+  return db.getAllAsync<Pocket>(`${POCKET_SELECT} ${includeArchived ? '' : 'WHERE pk.archived = 0'} ORDER BY pk.archived, pk.id`);
+}
+
+export function getPocket(db: DB, id: number) {
+  return db.getFirstAsync<Pocket>(`${POCKET_SELECT} WHERE pk.id = ?`, id);
+}
+
+export async function savePocket(
+  db: DB,
+  p: { id?: number; name: string; goal: number | null; card_id: number | null; recurring_id: number | null },
+) {
+  if (p.id) {
+    await db.runAsync(
+      'UPDATE pockets SET name = ?, goal = ?, card_id = ?, recurring_id = ? WHERE id = ?',
+      p.name, p.goal, p.card_id, p.recurring_id, p.id,
+    );
+    return p.id;
+  }
+  const r = await db.runAsync(
+    'INSERT INTO pockets (uid, name, goal, card_id, recurring_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    uid(), p.name, p.goal, p.card_id, p.recurring_id, nowStamp(),
+  );
+  return r.lastInsertRowId;
+}
+
+export async function setPocketArchived(db: DB, id: number, archived: boolean) {
+  await db.runAsync('UPDATE pockets SET archived = ? WHERE id = ?', archived ? 1 : 0, id);
+}
+
+/** Borra el bolsillo y sus movimientos (si no, quedarían transferencias sueltas sin bolsillo). */
+export async function deletePocket(db: DB, id: number) {
+  await db.withTransactionAsync(async () => {
+    await db.runAsync("DELETE FROM movements WHERE pocket_id = ? AND type IN ('pocket_in', 'pocket_out')", id);
+    await db.runAsync('DELETE FROM pockets WHERE id = ?', id);
+  });
+}
+
+export type PocketMoveInput = {
+  pocket_id: number;
+  type: 'pocket_in' | 'pocket_out';
+  amount: number;
+  concept: string;
+  date: string;
+  /** Contraparte fuera de la cuenta: saldo inicial (entrada) o pago de una obligación (salida). */
+  external: boolean;
+  category_id?: number | null;
+  /** Al pagar un gasto fijo desde el bolsillo, se marca pagado en el plan de ese mes. */
+  markRecurring?: { id: number; month: string; amount: number } | null;
+};
+
+export async function createPocketMove(db: DB, input: PocketMoveInput): Promise<number> {
+  let id = 0;
+  await db.withTransactionAsync(async () => {
+    const now = nowStamp();
+    const r = await db.runAsync(
+      `INSERT INTO movements (uid, type, amount, category_id, concept, date, settled, settled_at, pocket_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      uid(), input.type, input.amount, input.category_id ?? null, input.concept.trim(), input.date,
+      input.external ? 1 : 0, input.external ? now : null, input.pocket_id, now, now,
+    );
+    id = r.lastInsertRowId;
+    if (input.markRecurring) {
+      await setRecurringPaid(db, input.markRecurring.id, input.markRecurring.month, true, input.markRecurring.amount);
+    }
+  });
+  return id;
+}
+
+export async function updatePocketMove(db: DB, id: number, input: PocketMoveInput) {
+  await db.runAsync(
+    `UPDATE movements SET type = ?, amount = ?, concept = ?, date = ?, settled = ?,
+     settled_at = CASE WHEN ? = 1 THEN COALESCE(settled_at, ?) ELSE NULL END, pocket_id = ?, updated_at = ? WHERE id = ?`,
+    input.type, input.amount, input.concept.trim(), input.date, input.external ? 1 : 0,
+    input.external ? 1 : 0, nowStamp(), input.pocket_id, nowStamp(), id,
+  );
+}
+
+/** Totales históricos para el saldo libre de la cuenta principal. */
+export async function accountTotals(db: DB) {
+  const r = await db.getFirstAsync<{ income: number | null; expense_cash: number | null; pocket_in: number | null; pocket_out: number | null }>(
+    `SELECT
+       SUM(CASE WHEN type = 'income' THEN amount END) AS income,
+       SUM(CASE WHEN type = 'expense' AND card_purchase_id IS NULL THEN amount END) AS expense_cash,
+       SUM(CASE WHEN type = 'pocket_in' AND settled = 0 THEN amount END) AS pocket_in,
+       SUM(CASE WHEN type = 'pocket_out' AND settled = 0 THEN amount END) AS pocket_out
+     FROM movements`,
+  );
+  return {
+    income: r?.income ?? 0,
+    expenseCash: r?.expense_cash ?? 0,
+    pocketIn: r?.pocket_in ?? 0,
+    pocketOut: r?.pocket_out ?? 0,
+  };
+}
+
+/** Pagos hechos desde un bolsillo entre dos fechas (inclusive), para no sugerir mover lo que ya se pagó. */
+export async function pocketPaymentsBetween(db: DB, pocketId: number, from: string, to: string) {
+  const r = await db.getFirstAsync<{ s: number | null }>(
+    `SELECT SUM(amount) AS s FROM movements
+     WHERE pocket_id = ? AND type = 'pocket_out' AND settled = 1 AND substr(date, 1, 10) BETWEEN ? AND ?`,
+    pocketId, from, to,
+  );
+  return r?.s ?? 0;
 }

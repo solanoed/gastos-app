@@ -131,7 +131,7 @@ export const TOOLS: Record<string, Tool> = {
         texto: { type: 'string' },
         categoria: { type: 'string' },
         persona: { type: 'string' },
-        tipo: { type: 'string', enum: ['expense', 'income', 'lent', 'borrowed'], description: 'expense=gasto, income=ingreso, lent=me deben, borrowed=yo debo' },
+        tipo: { type: 'string', enum: ['expense', 'income', 'lent', 'borrowed', 'pocket_in', 'pocket_out'], description: 'expense=gasto, income=ingreso, lent=me deben, borrowed=yo debo, pocket_in=plata pasada a un bolsillo, pocket_out=plata sacada de un bolsillo o pago hecho desde él (no son gasto)' },
         desde: { type: 'string', description: 'YYYY-MM-DD' },
         hasta: { type: 'string', description: 'YYYY-MM-DD' },
         limite: { type: 'number', description: 'Máximo de resultados (por defecto 30)' },

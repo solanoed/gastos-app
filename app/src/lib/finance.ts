@@ -114,3 +114,21 @@ export function paymentInMonth(p: PurchaseLike, month: string): number {
   const rows = amortization(p.amount, p.installments, p.monthly_rate, p.installment_override);
   return rows[idx].payment;
 }
+
+export type AccountTotals = { income: number; expenseCash: number; pocketIn: number; pocketOut: number };
+
+/**
+ * Saldo libre de la cuenta principal: ingresos − gastos en efectivo/débito − lo neto que se pasó a bolsillos.
+ * Las compras con tarjeta no salen de la cuenta y los movimientos de bolsillo no son gasto.
+ */
+export function freeBalance(t: AccountTotals): number {
+  return t.income - t.expenseCash - (t.pocketIn - t.pocketOut);
+}
+
+/**
+ * Disponible del mes para el día a día. Lo que se pasa a bolsillos vinculados a una tarjeta o a un recurrente
+ * ya está restado como cuota/gasto fijo/ahorro; solo los bolsillos sin obligación descuentan aparte.
+ */
+export function monthAvailable(p: { income: number; fixed: number; saving: number; cardPay: number; pocketNetFree: number }): number {
+  return p.income - p.fixed - p.saving - p.cardPay - p.pocketNetFree;
+}

@@ -5,7 +5,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 import { getSetting, setSetting } from '@/db/repo';
-import { DB_VERSION } from '@/db/schema';
+import { DB_VERSION, seedPockets } from '@/db/schema';
 
 import { api, getSession } from './api';
 import { nowStamp } from './format';
@@ -21,13 +21,14 @@ const TABLES: Record<string, string[]> = {
     'id', 'uid', 'card_id', 'description', 'amount', 'installments', 'monthly_rate',
     'installment_override', 'purchase_date', 'first_payment_month', 'category_id',
   ],
-  movements: [
-    'id', 'uid', 'type', 'amount', 'category_id', 'concept', 'person_id', 'date',
-    'settled', 'settled_at', 'card_purchase_id', 'created_at', 'updated_at',
-  ],
-  attachments: ['id', 'uid', 'movement_id', 'uri'],
   recurring: ['id', 'uid', 'kind', 'name', 'amount', 'day', 'goal', 'saved_initial', 'active', 'sort'],
   recurring_marks: ['recurring_id', 'month', 'paid', 'amount'],
+  pockets: ['id', 'uid', 'name', 'goal', 'card_id', 'recurring_id', 'archived', 'created_at'],
+  movements: [
+    'id', 'uid', 'type', 'amount', 'category_id', 'concept', 'person_id', 'date',
+    'settled', 'settled_at', 'card_purchase_id', 'pocket_id', 'created_at', 'updated_at',
+  ],
+  attachments: ['id', 'uid', 'movement_id', 'uri'],
 };
 
 /** Columnas NOT NULL locales que no viajan al servidor. */
@@ -38,6 +39,7 @@ const LOCAL_DEFAULTS: Record<string, Record<string, () => unknown>> = {
   card_purchases: { created_at: nowStamp },
   attachments: { created_at: nowStamp },
   recurring: { created_at: nowStamp },
+  pockets: { created_at: nowStamp },
 };
 
 type Row = Record<string, unknown>;
@@ -169,6 +171,8 @@ export async function restoreFromServer(db: SQLiteDatabase) {
         await db.runAsync(sql, values as (string | number | null)[]);
       }
     }
+    // Copia de antes de los bolsillos: se vuelven a sembrar los saldos iniciales.
+    if (!snap.pockets) await seedPockets(db);
   });
 
   const s = await getSession();

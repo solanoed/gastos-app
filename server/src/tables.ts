@@ -83,6 +83,7 @@ export const TABLES: TableSpec[] = [
       ['settled', 'integer'],
       ['settled_at', 'text'],
       ['card_purchase_id', 'integer'],
+      ['pocket_id', 'integer'],
       ['created_at', 'text'],
       ['updated_at', 'text'],
     ],
@@ -121,6 +122,20 @@ export const TABLES: TableSpec[] = [
       ['month', 'text'],
       ['paid', 'integer'],
       ['amount', 'bigint'],
+    ],
+  },
+  {
+    name: 'pockets',
+    primaryKey: ['id'],
+    columns: [
+      ['id', 'integer'],
+      ['uid', 'text'],
+      ['name', 'text'],
+      ['goal', 'bigint'],
+      ['card_id', 'integer'],
+      ['recurring_id', 'integer'],
+      ['archived', 'integer'],
+      ['created_at', 'text'],
     ],
   },
 ];

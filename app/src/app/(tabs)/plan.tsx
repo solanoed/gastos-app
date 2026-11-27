@@ -17,6 +17,7 @@ import {
 import type { Category, Recurring, RecurringKind } from '@/db/types';
 import { useBump, useData } from '@/hooks/use-data';
 import { useTheme } from '@/hooks/use-theme';
+import { monthAvailable } from '@/lib/finance';
 import { addMonths, currentMonth, money, monthLabel, parseAmount } from '@/lib/format';
 
 const SECTIONS: { kind: RecurringKind; title: string; empty: string; check: string; icon: string }[] = [
@@ -55,7 +56,7 @@ export default function Plan() {
   const income = sum('income') + totals.income;
   const fixed = sum('fixed');
   const saving = sum('saving');
-  const available = income - fixed - saving - cardPay;
+  const available = monthAvailable({ income, fixed, saving, cardPay, pocketNetFree: totals.pocketNetFree });
   const spentMap = new Map(spent.map((s) => [s.category_id, s.total]));
 
   async function toggle(r: Recurring) {
@@ -79,6 +80,9 @@ export default function Plan() {
         <Line label="Gastos fijos" value={fixed} sign="−" />
         <Line label="Ahorro" value={saving} sign="−" />
         <Line label="Cuotas de tarjeta" value={cardPay} sign="−" />
+        {totals.pocketNetFree ? (
+          <Line label="A bolsillos sin obligación" value={Math.abs(totals.pocketNetFree)} sign={totals.pocketNetFree > 0 ? '−' : '+'} />
+        ) : null}
         <Divider />
         <Row between>
           <Txt bold>Disponible para el día a día</Txt>

@@ -5,7 +5,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 import { getSetting, setSetting } from '@/db/repo';
-import { DB_VERSION, seedPockets } from '@/db/schema';
+import { DB_VERSION, seedDebts, seedPockets } from '@/db/schema';
 
 import { api, getSession } from './api';
 import { nowStamp } from './format';
@@ -26,7 +26,7 @@ const TABLES: Record<string, string[]> = {
   pockets: ['id', 'uid', 'name', 'goal', 'card_id', 'recurring_id', 'usd_due', 'usd_rate', 'archived', 'created_at'],
   movements: [
     'id', 'uid', 'type', 'amount', 'category_id', 'concept', 'person_id', 'date',
-    'settled', 'settled_at', 'card_purchase_id', 'pocket_id', 'created_at', 'updated_at',
+    'settled', 'settled_at', 'card_purchase_id', 'pocket_id', 'due_date', 'debt_id', 'group_id', 'created_at', 'updated_at',
   ],
   attachments: ['id', 'uid', 'movement_id', 'uri'],
 };
@@ -73,7 +73,7 @@ async function uploadMissingFiles(snap: Snapshot) {
     const ext = f.name.split('.').pop()?.toLowerCase() ?? 'jpg';
     const form = new FormData();
     // React Native acepta { uri, name, type } como archivo en FormData.
-    form.append('file', { uri: f.uri, name: f.name, type: ext === 'png' ? 'image/png' : 'image/jpeg' } as unknown as Blob);
+    form.append('file', { uri: f.uri, name: f.name, type: ext === 'png' ? 'image/png' : ext === 'pdf' ? 'application/pdf' : 'image/jpeg' } as unknown as Blob);
     await fetch(`${s.server}/files/${f.name}`, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${s.token}` },
@@ -161,6 +161,8 @@ export async function restoreFromServer(db: SQLiteDatabase) {
 
   const order = Object.keys(TABLES);
   await db.withTransactionAsync(async () => {
+    // Abonos (debt_id) y partes de un grupo (group_id) apuntan a otros movimientos: el FK se revisa al final.
+    await db.execAsync('PRAGMA defer_foreign_keys = ON');
     for (const t of [...order].reverse()) await db.runAsync(`DELETE FROM ${t}`);
     for (const t of order) {
       const defaults = LOCAL_DEFAULTS[t] ?? {};
@@ -173,6 +175,8 @@ export async function restoreFromServer(db: SQLiteDatabase) {
     }
     // Copia de antes de los bolsillos: se vuelven a sembrar los saldos iniciales.
     if (!snap.pockets) await seedPockets(db);
+    // Copia de antes de Deudas (sin due_date/debt_id/group_id): siembra a Ricardo si no tiene deudas.
+    if (!(snap.movements ?? []).some((m) => 'debt_id' in m)) await seedDebts(db);
   });
 
   const s = await getSession();

@@ -1,16 +1,18 @@
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useLayoutEffect, useState } from 'react';
-import { Alert, View } from 'react-native';
+import { Alert, Pressable, View } from 'react-native';
 
+import { AbonoSheet } from '@/components/abono-sheet';
 import { MovementForm } from '@/components/movement-form';
 import { MovementRow } from '@/components/movement-row';
 import { Avatar, Button, Card, Field, IconButton, Input, Row, Screen, SectionTitle, Segmented, Sheet, Txt } from '@/components/ui';
 import { deletePerson, getPerson, listMovements, settlePerson, updatePerson } from '@/db/repo';
-import type { MovementType, Person } from '@/db/types';
+import { DEBT_STATUS_LABEL, type Movement, type MovementType, type Person } from '@/db/types';
 import { useBump, useData } from '@/hooks/use-data';
 import { useTheme } from '@/hooks/use-theme';
 import { openWhatsApp, pickContact } from '@/lib/contacts';
+import { debtLabel, debtLeft, debtStatus, dueInfo, reminderText } from '@/lib/debts';
 import { money } from '@/lib/format';
 
 export default function PersonaDetalle() {
@@ -23,6 +25,7 @@ export default function PersonaDetalle() {
   const [form, setForm] = useState<MovementType | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [show, setShow] = useState<'pending' | 'all'>('pending');
+  const [abonar, setAbonar] = useState<Movement | null>(null);
 
   const { data } = useData(async (d) => {
     const [person, movements] = await Promise.all([getPerson(d, personId), listMovements(d, { personId, limit: 500 })]);
@@ -47,8 +50,9 @@ export default function PersonaDetalle() {
   }
   const { person, movements } = data;
   const debts = movements.filter((m) => m.type === 'lent' || m.type === 'borrowed');
-  const pending = debts.filter((m) => !m.settled);
-  const balance = pending.reduce((s, m) => s + (m.type === 'lent' ? m.amount : -m.amount), 0);
+  const pending = debts.filter((m) => debtLeft(m) > 0);
+  // Saldo = lo que falta de cada deuda (monto − abonos).
+  const balance = pending.reduce((s, m) => s + (m.type === 'lent' ? debtLeft(m) : -debtLeft(m)), 0);
   const shown = show === 'pending' ? pending : movements;
   const color = balance > 0 ? t.info : balance < 0 ? t.warning : t.textSecondary;
 
@@ -74,7 +78,7 @@ export default function PersonaDetalle() {
     const detail = pending
       .filter((m) => m.type === 'lent')
       .slice(0, 8)
-      .map((m) => `• ${m.concept || m.cat_name || 'Préstamo'}: ${money(m.amount)}`)
+      .map((m) => `• ${debtLabel(m)}: ${money(debtLeft(m))}${m.paid ? ` (de ${money(m.amount)}, ya abonaste ${money(m.paid)})` : ''}${m.due_date ? ` · vence ${m.due_date}` : ''}`)
       .join('\n');
     const first = person.name.split(' ')[0];
     openWhatsApp(person.phone, `Hola ${first}, te recuerdo que tienes pendiente ${money(balance)}:\n${detail}`);
@@ -107,6 +111,43 @@ export default function PersonaDetalle() {
         </Row>
       ) : null}
 
+      {pending.length ? (
+        <>
+          <SectionTitle title="Deudas abiertas" />
+          <Card>
+            {pending.map((m) => {
+              const st = debtStatus(m);
+              const due = dueInfo(m);
+              return (
+                <View key={m.id} style={{ gap: 6, paddingVertical: 4 }}>
+                  <Row between>
+                    <Pressable style={{ flex: 1 }} onPress={() => router.push({ pathname: '/movimiento/[id]', params: { id: String(m.id) } })}>
+                      <Txt bold numberOfLines={1}>
+                        {m.type === 'lent' ? 'Te debe' : 'Le debes'} · {debtLabel(m)}
+                      </Txt>
+                      <Txt variant="caption" color={due?.overdue ? t.danger : due?.soon ? t.warning : t.textSecondary}>
+                        {DEBT_STATUS_LABEL[st]} · {m.date.slice(0, 10)}
+                        {m.paid ? ` · abonado ${money(m.paid)} de ${money(m.amount)}` : ''}
+                        {due ? ` · ${due.label}` : ''}
+                      </Txt>
+                    </Pressable>
+                    <Txt bold color={m.type === 'lent' ? t.info : t.warning}>
+                      {money(debtLeft(m))}
+                    </Txt>
+                  </Row>
+                  <Row>
+                    <Button title="Abonar" icon="hand-coin-outline" small onPress={() => setAbonar(m)} style={{ flex: 1 }} />
+                    {m.type === 'lent' && person.phone ? (
+                      <Button title="Recordar" icon="whatsapp" small variant="secondary" onPress={() => openWhatsApp(person.phone!, reminderText(person.name, m))} style={{ flex: 1 }} />
+                    ) : null}
+                  </Row>
+                </View>
+              );
+            })}
+          </Card>
+        </>
+      ) : null}
+
       <SectionTitle title="Movimientos" />
       <Segmented
         options={[
@@ -125,6 +166,7 @@ export default function PersonaDetalle() {
       </Card>
 
       <MovementForm visible={form !== null} onClose={() => setForm(null)} initial={{ type: form ?? 'lent', person: person.name }} />
+      <AbonoSheet debt={abonar} onClose={() => setAbonar(null)} />
       {editOpen ? <EditPerson person={person} onClose={() => setEditOpen(false)} /> : null}
     </Screen>
   );

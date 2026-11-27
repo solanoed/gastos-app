@@ -89,6 +89,11 @@ export function PocketCard({ pocket, plan, onPress, onMove, onPayUsd }: Props) {
               <Txt variant="small" bold color={tone}>
                 No alcanza: faltan {money(plan.toMove)}. Mueve {money(plan.toMove)} a {pocket.name}.
               </Txt>
+              {plan.fromDebts ? (
+                <Txt variant="caption" muted>
+                  ¿De dónde? Pendiente en Me deben: {plan.fromDebts}
+                </Txt>
+              ) : null}
               {onMove ? <Button small title={`Mover ${money(plan.toMove)}`} icon="arrow-right-bold" onPress={() => onMove(plan.toMove)} /> : null}
             </>
           ) : (

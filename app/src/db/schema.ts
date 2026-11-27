@@ -3,7 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { nowStamp } from '@/lib/format';
 import { uid } from '@/lib/uid';
 
-export const DB_VERSION = 4;
+export const DB_VERSION = 5;
 
 export async function migrate(db: SQLiteDatabase) {
   await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
@@ -167,6 +167,19 @@ export async function migrate(db: SQLiteDatabase) {
     version = 4;
   }
 
+  if (version === 4) {
+    // Deudas: vencimiento de lent/borrowed, abonos (income/expense con debt_id) y pagos grupales (partes lent con group_id).
+    await db.execAsync(`
+      ALTER TABLE movements ADD COLUMN due_date TEXT NULL;
+      ALTER TABLE movements ADD COLUMN debt_id INTEGER NULL REFERENCES movements(id) ON DELETE SET NULL;
+      ALTER TABLE movements ADD COLUMN group_id INTEGER NULL REFERENCES movements(id) ON DELETE CASCADE;
+      CREATE INDEX IF NOT EXISTS idx_movements_debt ON movements(debt_id);
+      CREATE INDEX IF NOT EXISTS idx_movements_group ON movements(group_id);
+    `);
+    await seedDebts(db);
+    version = 5;
+  }
+
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }
 
@@ -228,5 +241,48 @@ export async function seedPockets(db: SQLiteDatabase) {
        VALUES (?, 'pocket_in', ?, 'Saldo inicial', ?, 1, ?, ?, ?, ?)`,
       uid(), p.opening, POCKET_SEED_DATE, now, r.lastInsertRowId, now, now,
     );
+  }
+}
+
+/**
+ * Préstamos a Ricardo (primo de David) que ya existían al empezar a usar Deudas. La fecha es la del registro en la app
+ * (27 nov 2026), no la del préstamo original. El abono de $1.400.000 ya se había recibido: va con `settled = 1`
+ * (abono histórico), así que baja la deuda sin sumar al saldo libre ni a los ingresos del mes.
+ */
+const DEBT_SEED = {
+  person: 'Ricardo',
+  date: '2026-11-27',
+  debts: [
+    { amount: 3_700_000, concept: 'Préstamo (registrado el 27 nov 2026)', paid: 0 },
+    { amount: 2_800_000, concept: 'Préstamo (registrado el 27 nov 2026)', paid: 1_400_000 },
+  ],
+};
+
+export async function seedDebts(db: SQLiteDatabase) {
+  const existing = await db.getFirstAsync<{ id: number }>('SELECT id FROM people WHERE name = ? COLLATE NOCASE', DEBT_SEED.person);
+  if (existing) {
+    const has = await db.getFirstAsync<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM movements WHERE person_id = ? AND type IN ('lent', 'borrowed')",
+      existing.id,
+    );
+    if (has && has.n > 0) return;
+  }
+  const now = nowStamp();
+  const personId =
+    existing?.id ??
+    (await db.runAsync('INSERT INTO people (uid, name, created_at) VALUES (?, ?, ?)', uid(), DEBT_SEED.person, now)).lastInsertRowId;
+  for (const d of DEBT_SEED.debts) {
+    const r = await db.runAsync(
+      `INSERT INTO movements (uid, type, amount, concept, person_id, date, created_at, updated_at)
+       VALUES (?, 'lent', ?, ?, ?, ?, ?, ?)`,
+      uid(), d.amount, d.concept, personId, DEBT_SEED.date, now, now,
+    );
+    if (d.paid > 0) {
+      await db.runAsync(
+        `INSERT INTO movements (uid, type, amount, concept, person_id, date, settled, settled_at, debt_id, created_at, updated_at)
+         VALUES (?, 'income', ?, 'Abono recibido antes de usar la app', ?, ?, 1, ?, ?, ?, ?)`,
+        uid(), d.paid, personId, DEBT_SEED.date, now, r.lastInsertRowId, now, now,
+      );
+    }
   }
 }

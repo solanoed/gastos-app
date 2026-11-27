@@ -19,6 +19,7 @@ const TYPE_FILTERS: { value: MovementType; label: string; icon: string }[] = [
   { value: 'borrowed', label: 'Debo', icon: 'account-arrow-right' },
   { value: 'pocket_in', label: 'A bolsillo', icon: 'piggy-bank' },
   { value: 'pocket_out', label: 'Desde bolsillo', icon: 'piggy-bank-outline' },
+  { value: 'group', label: 'Pago grupal', icon: 'account-group' },
 ];
 
 export default function Historial() {
@@ -31,7 +32,8 @@ export default function Historial() {
 
   const { data: cats } = useData((db) => listCategories(db), []);
   const { data: rows } = useData(
-    (db) => listMovements(db, { month: month ?? undefined, search, categoryId, type }),
+    // Las partes de un pago grupal se ven al abrir el grupo (una sola fila "Pago grupal").
+    (db) => listMovements(db, { month: month ?? undefined, search, categoryId, type, hideGroupParts: true }),
     [month, search, categoryId, type],
   );
 
@@ -45,9 +47,9 @@ export default function Historial() {
       sections.push(s);
     }
     s.data.push(m);
-    if (m.type === 'expense') s.total += m.amount;
+    if (m.type === 'expense' || m.type === 'group') s.total += m.amount;
   }
-  const totalExpense = (rows ?? []).filter((m) => m.type === 'expense').reduce((s, m) => s + m.amount, 0);
+  const totalExpense = (rows ?? []).filter((m) => m.type === 'expense' || m.type === 'group').reduce((s, m) => s + m.amount, 0);
   const totalIncome = (rows ?? []).filter((m) => m.type === 'income').reduce((s, m) => s + m.amount, 0);
 
   return (

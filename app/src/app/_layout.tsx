@@ -53,6 +53,7 @@ export default function RootLayout() {
                 <Stack.Screen name="tarjeta/[id]" options={{ title: 'Tarjeta' }} />
                 <Stack.Screen name="movimiento/[id]" options={{ title: 'Movimiento' }} />
                 <Stack.Screen name="bolsillo/[id]" options={{ title: 'Bolsillo' }} />
+                <Stack.Screen name="deudas" options={{ title: 'Deudas' }} />
               </Stack>
             </LockGate>
           </AuthGate>

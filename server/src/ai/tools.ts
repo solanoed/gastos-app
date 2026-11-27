@@ -18,6 +18,14 @@ const num = (v: unknown) => (typeof v === 'number' ? v : typeof v === 'string' &
 const today = () => toDateKey(new Date());
 const thisMonth = () => toMonthKey(new Date());
 
+// Mismas reglas que la app (app/src/db/repo.ts):
+// - Un abono histórico (debt_id con settled = 1) ya estaba en la cuenta: no cuenta como ingreso ni gasto.
+// - Un pago grupal sale completo de la cuenta, pero el consumo propio es el total menos las partes de los demás.
+// - Los abonos a deudas no son consumo.
+const IN_ACCOUNT = 'NOT (debt_id IS NOT NULL AND settled = 1)';
+const ownSpend = (a: string) =>
+  `CASE WHEN ${a}.type = 'group' THEN GREATEST(0, ${a}.amount - COALESCE((SELECT SUM(g.amount) FROM movements g WHERE g.user_id = ${a}.user_id AND g.group_id = ${a}.id), 0)) ELSE ${a}.amount END`;
+
 async function q<T>(sql: string, params: unknown[]): Promise<T[]> {
   return (await pool.query(sql, params)).rows as T[];
 }
@@ -49,8 +57,8 @@ export const TOOLS: Record<string, Tool> = {
         [userId, mes],
       );
       const [tot] = await q<{ ingresos_extra: number; gasto_efectivo: number; compras_tarjeta: number; prestado: number }>(
-        `SELECT COALESCE(SUM(amount) FILTER (WHERE type = 'income'), 0) AS ingresos_extra,
-                COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND card_purchase_id IS NULL), 0) AS gasto_efectivo,
+        `SELECT COALESCE(SUM(amount) FILTER (WHERE type = 'income' AND ${IN_ACCOUNT}), 0) AS ingresos_extra,
+                COALESCE(SUM(amount) FILTER (WHERE type IN ('expense', 'group') AND card_purchase_id IS NULL AND ${IN_ACCOUNT}), 0) AS gasto_efectivo,
                 COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND card_purchase_id IS NOT NULL), 0) AS compras_tarjeta,
                 COALESCE(SUM(amount) FILTER (WHERE type = 'lent'), 0) AS prestado
          FROM movements WHERE user_id = $1 AND substr(date, 1, 7) = $2`,
@@ -88,9 +96,9 @@ export const TOOLS: Record<string, Tool> = {
     },
     run(userId, args) {
       return q(
-        `SELECT COALESCE(c.name, 'Sin categoría') AS categoria, SUM(m.amount) AS total, COUNT(*) AS cantidad, c.budget AS presupuesto_mensual
+        `SELECT COALESCE(c.name, 'Sin categoría') AS categoria, SUM(${ownSpend('m')}) AS total, COUNT(*) AS cantidad, c.budget AS presupuesto_mensual
          FROM movements m LEFT JOIN categories c ON c.user_id = m.user_id AND c.id = m.category_id
-         WHERE m.user_id = $1 AND m.type = 'expense' AND substr(m.date, 1, 10) BETWEEN $2 AND $3
+         WHERE m.user_id = $1 AND m.type IN ('expense', 'group') AND m.debt_id IS NULL AND substr(m.date, 1, 10) BETWEEN $2 AND $3
          GROUP BY c.name, c.budget ORDER BY total DESC`,
         [userId, str(args.desde) ?? `${thisMonth()}-01`, str(args.hasta) ?? today()],
       );
@@ -111,9 +119,9 @@ export const TOOLS: Record<string, Tool> = {
     run(userId, args) {
       const cat = str(args.categoria);
       return q(
-        `SELECT substr(m.date, 1, 7) AS mes, SUM(m.amount) AS total, COUNT(*) AS cantidad
+        `SELECT substr(m.date, 1, 7) AS mes, SUM(${ownSpend('m')}) AS total, COUNT(*) AS cantidad
          FROM movements m LEFT JOIN categories c ON c.user_id = m.user_id AND c.id = m.category_id
-         WHERE m.user_id = $1 AND m.type = 'expense' AND substr(m.date, 1, 7) BETWEEN $2 AND $3
+         WHERE m.user_id = $1 AND m.type IN ('expense', 'group') AND m.debt_id IS NULL AND substr(m.date, 1, 7) BETWEEN $2 AND $3
          ${cat ? 'AND c.name ILIKE $4' : ''}
          GROUP BY mes ORDER BY mes`,
         cat
@@ -131,7 +139,7 @@ export const TOOLS: Record<string, Tool> = {
         texto: { type: 'string' },
         categoria: { type: 'string' },
         persona: { type: 'string' },
-        tipo: { type: 'string', enum: ['expense', 'income', 'lent', 'borrowed', 'pocket_in', 'pocket_out'], description: 'expense=gasto, income=ingreso, lent=me deben, borrowed=yo debo, pocket_in=plata pasada a un bolsillo, pocket_out=plata sacada de un bolsillo o pago hecho desde él (no son gasto)' },
+        tipo: { type: 'string', enum: ['expense', 'income', 'lent', 'borrowed', 'pocket_in', 'pocket_out', 'group'], description: 'expense=gasto, income=ingreso, lent=me deben, borrowed=yo debo, pocket_in=plata pasada a un bolsillo, pocket_out=plata sacada de un bolsillo o pago hecho desde él (no son gasto), group=pago grupal (el usuario pagó toda la cuenta; las partes de los demás son lent con group_id). Un income/expense con debt_id es un abono a esa deuda.' },
         desde: { type: 'string', description: 'YYYY-MM-DD' },
         hasta: { type: 'string', description: 'YYYY-MM-DD' },
         limite: { type: 'number', description: 'Máximo de resultados (por defecto 30)' },
@@ -166,23 +174,36 @@ export const TOOLS: Record<string, Tool> = {
   },
 
   deudas: {
-    description: 'Quién le debe al usuario y a quién le debe él (solo pendientes), con el detalle de cada préstamo.',
+    description:
+      'Quién le debe al usuario y a quién le debe él (solo pendientes), con el detalle de cada deuda: monto original, abonado, lo que falta, estado (pendiente/parcial) y vencimiento.',
     parameters: { type: 'object', properties: {} },
     async run(userId) {
-      const rows = await q<{ persona: string; tipo: string; valor: number; concepto: string; fecha: string }>(
-        `SELECT p.name AS persona, m.type AS tipo, m.amount AS valor, m.concept AS concepto, substr(m.date, 1, 10) AS fecha
+      const rows = await q<{ persona: string; tipo: string; valor: number; abonado: number; concepto: string; fecha: string; vence: string | null }>(
+        `SELECT p.name AS persona, m.type AS tipo, m.amount AS valor, m.concept AS concepto, substr(m.date, 1, 10) AS fecha, m.due_date AS vence,
+                COALESCE((SELECT SUM(a.amount) FROM movements a WHERE a.user_id = m.user_id AND a.debt_id = m.id), 0) AS abonado
          FROM movements m JOIN people p ON p.user_id = m.user_id AND p.id = m.person_id
          WHERE m.user_id = $1 AND m.type IN ('lent', 'borrowed') AND m.settled = 0 ORDER BY p.name, m.date`,
         [userId],
       );
       const byPerson = new Map<string, { persona: string; saldo: number; detalle: unknown[] }>();
       for (const r of rows) {
+        const falta = Math.max(0, r.valor - r.abonado);
+        if (falta === 0) continue;
         const e = byPerson.get(r.persona) ?? { persona: r.persona, saldo: 0, detalle: [] };
-        e.saldo += r.tipo === 'lent' ? r.valor : -r.valor;
-        e.detalle.push({ fecha: r.fecha, valor: r.valor, concepto: r.concepto, tipo: r.tipo === 'lent' ? 'me debe' : 'le debo' });
+        e.saldo += r.tipo === 'lent' ? falta : -falta;
+        e.detalle.push({
+          fecha: r.fecha,
+          valor_original: r.valor,
+          abonado: r.abonado,
+          falta,
+          estado: r.abonado > 0 ? 'parcial' : 'pendiente',
+          vence: r.vence,
+          concepto: r.concepto,
+          tipo: r.tipo === 'lent' ? 'me debe' : 'le debo',
+        });
         byPerson.set(r.persona, e);
       }
-      return { nota: 'saldo positivo = le debe al usuario; negativo = el usuario le debe', personas: [...byPerson.values()] };
+      return { nota: 'saldo positivo = le debe al usuario; negativo = el usuario le debe (ya descontados los abonos)', personas: [...byPerson.values()] };
     },
   },
 

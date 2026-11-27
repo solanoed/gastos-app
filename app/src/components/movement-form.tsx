@@ -1,8 +1,6 @@
-import { Image } from 'expo-image';
-import * as ImagePicker from 'expo-image-picker';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useEffect, useMemo, useState } from 'react';
-import { Alert, Pressable, View } from 'react-native';
+import { Alert, View } from 'react-native';
 
 import {
   createMovement,
@@ -14,19 +12,24 @@ import {
   listCategories,
   listPeople,
   listPockets,
+  openDebts,
+  registerAbono,
   updateMovement,
 } from '@/db/repo';
-import type { Attachment, Card, Category, MovementType, Person, Pocket } from '@/db/types';
+import type { Attachment, Card, Category, Movement, MovementType, Person, Pocket } from '@/db/types';
+import { abonoTypeFor, isDebtType } from '@/db/types';
 import { useBump } from '@/hooks/use-data';
 import { useTheme } from '@/hooks/use-theme';
 import { eaToMonthly, firstPaymentMonth, installmentAmount } from '@/lib/finance';
 import { pickContact } from '@/lib/contacts';
+import { debtLabel, debtLeft } from '@/lib/debts';
 import { money, monthLabel, parseAmount, todayKey, yesterdayKey } from '@/lib/format';
 import { Spacing } from '@/constants/theme';
 
+import { AttachmentPicker } from './attachments';
 import { suggestedPocket } from './designate-sheet';
 
-import { Button, Chip, Field, Icon, Input, Row, Segmented, Sheet, Txt } from './ui';
+import { Button, Chip, Field, Input, Row, Segmented, Sheet, Txt } from './ui';
 
 export type FormInitial = {
   type?: MovementType;
@@ -35,8 +38,17 @@ export type FormInitial = {
   concept?: string;
   person?: string;
   date?: string;
+  due_date?: string | null;
+  /** Abrir ya vinculado a una deuda (abono). */
+  debt_id?: number | null;
   card?: { card_id: number; installments: number } | null;
 };
+
+function addDays(key: string, n: number): string {
+  const [y, m, d] = key.split('-').map(Number);
+  const x = new Date(y, m - 1, d + n);
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+}
 
 type Props = {
   visible: boolean;
@@ -66,6 +78,9 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
   const [people, setPeople] = useState<Person[]>([]);
   const [pockets, setPockets] = useState<Pocket[]>([]);
   const [designateId, setDesignateId] = useState<number | null>(null);
+  const [debts, setDebts] = useState<Movement[]>([]);
+  const [debtId, setDebtId] = useState<number | null>(null);
+  const [dueDate, setDueDate] = useState('');
 
   const [type, setType] = useState<MovementType>('expense');
   const [amountText, setAmountText] = useState('');
@@ -88,8 +103,9 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
     if (!visible) return;
     let alive = true;
     (async () => {
-      const [cats, cs, ps, pks] = await Promise.all([listCategories(db), listCards(db), listPeople(db), listPockets(db)]);
+      const [cats, cs, ps, pks, ds] = await Promise.all([listCategories(db), listCards(db), listPeople(db), listPockets(db), openDebts(db)]);
       if (!alive) return;
+      setDebts(ds);
       setCategories(cats);
       setCards(cs);
       setPeople(ps);
@@ -108,6 +124,13 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         setConcept(m.concept);
         setPerson(m.person_name ?? '');
         setDate(m.date.slice(0, 10));
+        setDueDate(m.due_date ?? '');
+        setDebtId(m.debt_id);
+        // La deuda de un abono ya puede estar saldada: se agrega para que siga en el selector.
+        if (m.debt_id && !ds.some((d) => d.id === m.debt_id)) {
+          const d = await getMovement(db, m.debt_id);
+          if (alive && d) setDebts([...ds, d]);
+        }
         setPayWithCard(!!m.card_id);
         setCardId(m.card_id ?? cs[0]?.id ?? null);
         setInstallmentsText(String(m.installments ?? 1));
@@ -119,8 +142,15 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         setAmountText(i.amount ? String(i.amount) : '');
         setCategoryId(i.category_id ?? null);
         setConcept(i.concept ?? '');
-        setPerson(i.person ?? '');
         setDate(i.date ?? todayKey());
+        setDueDate(i.due_date ?? '');
+        setDebtId(i.debt_id ?? null);
+        const linked = i.debt_id ? ds.find((d) => d.id === i.debt_id) : null;
+        setPerson(linked?.person_name ?? i.person ?? '');
+        if (linked) {
+          setType(abonoTypeFor(linked.type as 'lent' | 'borrowed'));
+          if (!i.amount) setAmountText(String(debtLeft(linked)));
+        }
         setPayWithCard(!!i.card);
         setCardId(i.card?.card_id || cs[0]?.id || null);
         setInstallmentsText(String(i.card?.installments ?? 1));
@@ -135,7 +165,18 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
   }, [visible, movementId]);
 
   const amount = parseAmount(amountText);
-  const isDebt = type === 'lent' || type === 'borrowed';
+  const isDebt = isDebtType(type);
+  // Ingreso con persona = alguien me paga (abona a un "me debe"); gasto con persona = yo pago (abona a un "debo").
+  const canAbono = type === 'income' || type === 'expense';
+  const personDebts = canAbono
+    ? debts.filter(
+        (d) =>
+          d.type === (type === 'income' ? 'lent' : 'borrowed') &&
+          (d.id === debtId || (!!person.trim() && (d.person_name ?? '').toLowerCase() === person.trim().toLowerCase())),
+      )
+    : [];
+  const selectedDebt = canAbono ? personDebts.find((d) => d.id === debtId) ?? null : null;
+
   const kind = type === 'income' ? 'income' : 'expense';
   const visibleCats = categories.filter((c) => c.kind === kind);
   const card = cards.find((c) => c.id === cardId) ?? null;
@@ -156,25 +197,13 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
     card_id: payWithCard ? cardId : null,
   });
 
-  async function pickImages(fromCamera: boolean) {
-    const perm = fromCamera
-      ? await ImagePicker.requestCameraPermissionsAsync()
-      : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permiso necesario', fromCamera ? 'Activa el permiso de cámara.' : 'Activa el permiso de fotos.');
-      return;
-    }
-    const opts: ImagePicker.ImagePickerOptions = { mediaTypes: 'images', quality: 0.7 };
-    const res = fromCamera
-      ? await ImagePicker.launchCameraAsync(opts)
-      : await ImagePicker.launchImageLibraryAsync({ ...opts, allowsMultipleSelection: true, selectionLimit: 10 });
-    if (!res.canceled) setNewImages((prev) => [...prev, ...res.assets.map((a) => a.uri)]);
-  }
-
   async function save() {
     if (!amount) return Alert.alert('Falta el monto', 'Escribe un valor, por ejemplo 15000 o 32k.');
     if (isDebt && !person.trim()) return Alert.alert('Falta la persona', '¿Quién te debe o a quién le debes?');
-    if (type === 'expense' && payWithCard && !card) return Alert.alert('Falta la tarjeta', 'Crea una tarjeta en la pestaña Tarjetas.');
+    if (isDebt && dueDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())) {
+      return Alert.alert('Fecha de vencimiento', 'Usa el formato AAAA-MM-DD, por ejemplo 2026-12-15.');
+    }
+    if (type === 'expense' && payWithCard && !card && !selectedDebt) return Alert.alert('Falta la tarjeta', 'Crea una tarjeta en la pestaña Tarjetas.');
     setSaving(true);
     try {
       const input = {
@@ -182,16 +211,28 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         amount,
         category_id: categoryId,
         concept,
-        person_name: isDebt ? person : null,
-        person_phone: isDebt ? personPhone : null,
+        person_name: person.trim() ? person : null,
+        person_phone: person.trim() ? personPhone : null,
         date,
+        due_date: isDebt ? dueDate.trim() || null : null,
+        debt_id: selectedDebt?.id ?? null,
         newImages,
-        card: type === 'expense' && payWithCard && card ? { card_id: card.id, installments, installment_override: override } : null,
+        card: type === 'expense' && payWithCard && card && !selectedDebt ? { card_id: card.id, installments, installment_override: override } : null,
       };
       let id: number;
       if (movementId) {
         await updateMovement(db, movementId, input, removed);
         id = movementId;
+      } else if (selectedDebt) {
+        // Mismo camino que el botón "Abonar" (registerAbono), con la designación a bolsillo incluida.
+        id = await registerAbono(db, {
+          debt_id: selectedDebt.id,
+          amount,
+          date,
+          concept: concept.trim() || undefined,
+          newImages,
+          designatePocketId: designateId,
+        });
       } else {
         id = await createMovement(db, input);
         const target = type === 'expense' ? pockets.find((p) => p.id === designateId) : null;
@@ -209,7 +250,7 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
       }
       bump();
       const cat = categories.find((c) => c.id === categoryId);
-      onSaved?.(id, `${cat?.name ?? (isDebt ? person : 'Movimiento')} · ${money(amount)}`);
+      onSaved?.(id, `${selectedDebt ? `Abono de ${person}` : cat?.name ?? (isDebt ? person : 'Movimiento')} · ${money(amount)}`);
       onClose();
     } catch (e) {
       Alert.alert('No se pudo guardar', (e as Error).message);
@@ -272,8 +313,11 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         </View>
       </Field>
 
-      {isDebt ? (
-        <Field label={type === 'lent' ? '¿Quién te debe?' : '¿A quién le debes?'}>
+      {isDebt || canAbono ? (
+        <Field
+          label={
+            type === 'lent' ? '¿Quién te debe?' : type === 'borrowed' ? '¿A quién le debes?' : type === 'income' ? '¿Quién te pagó? (opcional)' : '¿A quién le pagaste? (opcional)'
+          }>
           <Row>
             <Input value={person} onChangeText={setPerson} placeholder="Nombre" autoCapitalize="words" style={{ flex: 1 }} />
             <Button
@@ -293,10 +337,48 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
           {people.length ? (
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               {people.map((p) => (
-                <Chip key={p.id} label={p.name} icon="account" selected={person.toLowerCase() === p.name.toLowerCase()} onPress={() => setPerson(p.name)} />
+                <Chip
+                  key={p.id}
+                  label={p.name}
+                  icon="account"
+                  selected={person.toLowerCase() === p.name.toLowerCase()}
+                  onPress={() => {
+                    const same = person.toLowerCase() === p.name.toLowerCase();
+                    setPerson(same && !isDebt ? '' : p.name);
+                    if (same || !isDebt) setDebtId(null);
+                  }}
+                />
               ))}
             </View>
           ) : null}
+        </Field>
+      ) : null}
+
+      {personDebts.length ? (
+        <Field label="Abonar a una deuda" hint={selectedDebt ? `Este pago baja esa deuda. Después quedan ${money(Math.max(0, debtLeft(selectedDebt) - (movementId ? 0 : amount ?? 0)))}.` : 'Elige una para que el pago quede vinculado y baje lo que falta.'}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+            {personDebts.map((d) => (
+              <Chip
+                key={d.id}
+                icon={d.type === 'lent' ? 'account-arrow-left' : 'account-arrow-right'}
+                label={`${debtLabel(d)} · faltan ${money(debtLeft(d))}`}
+                selected={debtId === d.id}
+                onPress={() => setDebtId(debtId === d.id ? null : d.id)}
+              />
+            ))}
+          </View>
+        </Field>
+      ) : null}
+
+      {isDebt ? (
+        <Field label="Vence (opcional)" hint={dueDate ? undefined : 'Sin fecha de vencimiento'}>
+          <Row style={{ flexWrap: 'wrap' }}>
+            <Chip label="Sin fecha" selected={!dueDate} onPress={() => setDueDate('')} />
+            {[7, 15, 30].map((n) => (
+              <Chip key={n} label={`${n} días`} selected={dueDate === addDays(date, n)} onPress={() => setDueDate(addDays(date, n))} />
+            ))}
+            <Input value={dueDate} onChangeText={setDueDate} placeholder="AAAA-MM-DD" style={{ flex: 1, minWidth: 130, paddingVertical: 8 }} />
+          </Row>
         </Field>
       ) : null}
 
@@ -312,7 +394,7 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         </Row>
       </Field>
 
-      {type === 'expense' ? (
+      {type === 'expense' && !selectedDebt ? (
         <Field label="¿Cómo pagaste?">
           <Segmented
             options={[
@@ -365,7 +447,7 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         </Field>
       ) : null}
 
-      {type === 'expense' && !movementId && pockets.length ? (
+      {(type === 'expense' || selectedDebt) && !movementId && pockets.length ? (
         <Field label="Designar el mismo valor a un bolsillo (opcional)">
           <Row style={{ flexWrap: 'wrap' }}>
             {pockets.map((p) => (
@@ -386,23 +468,8 @@ export function MovementForm({ visible, onClose, movementId, initial, onSaved }:
         </Field>
       ) : null}
 
-      <Field label="Fotos (facturas, recuerdos)">
-        <Row>
-          <Button title="Cámara" icon="camera" variant="secondary" small onPress={() => pickImages(true)} />
-          <Button title="Galería" icon="image-multiple" variant="secondary" small onPress={() => pickImages(false)} />
-        </Row>
-        {shownImages.length ? (
-          <Row style={{ flexWrap: 'wrap' }}>
-            {shownImages.map((img) => (
-              <View key={img.key}>
-                <Image source={{ uri: img.uri }} style={{ width: 76, height: 76, borderRadius: 10 }} contentFit="cover" />
-                <Pressable onPress={img.remove} style={{ position: 'absolute', top: -6, right: -6, backgroundColor: t.danger, borderRadius: 12, padding: 2 }}>
-                  <Icon name="close" size={16} color="#fff" />
-                </Pressable>
-              </View>
-            ))}
-          </Row>
-        ) : null}
+      <Field label={isDebt || selectedDebt ? 'Recibo (foto o PDF)' : 'Fotos o PDF (facturas, recuerdos)'}>
+        <AttachmentPicker items={shownImages} onAdd={(uris) => setNewImages((prev) => [...prev, ...uris])} />
       </Field>
     </Sheet>
   );

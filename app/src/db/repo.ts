@@ -2,7 +2,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 
 import { eaToMonthly, firstPaymentMonth, paymentInMonth } from '@/lib/finance';
 import { deleteImage, persistImage } from '@/lib/files';
-import { nowStamp } from '@/lib/format';
+import { money, nowStamp } from '@/lib/format';
 import { uid } from '@/lib/uid';
 
 import type {
@@ -20,6 +20,7 @@ import type {
   Recurring,
   RecurringKind,
 } from './types';
+import { abonoTypeFor, isDebtType } from './types';
 
 type DB = SQLiteDatabase;
 
@@ -90,6 +91,21 @@ export async function setCategoryBudget(db: DB, id: number, budget: number | nul
   await db.runAsync('UPDATE categories SET budget = ? WHERE id = ?', budget, id);
 }
 
+// ---------- Deudas: fragmentos SQL ----------
+
+/** Suma de los abonos de la deuda `alias` (un lent o borrowed). */
+const debtPaid = (alias: string) => `COALESCE((SELECT SUM(a.amount) FROM movements a WHERE a.debt_id = ${alias}.id), 0)`;
+/** Lo que falta de la deuda `alias`: monto − abonos, nunca negativo. */
+const debtLeft = (alias: string) => `MAX(0, ${alias}.amount - ${debtPaid(alias)})`;
+/**
+ * Movimientos que tocan la cuenta. Un abono histórico (debt_id con settled = 1) ya estaba en la cuenta antes de
+ * registrarlo: baja la deuda pero no cuenta como ingreso/gasto ni mueve el saldo libre.
+ */
+const inAccount = (alias: string) => `NOT (${alias}.debt_id IS NOT NULL AND ${alias}.settled = 1)`;
+/** Gasto propio: en un pago grupal es el total menos las partes de los demás; los abonos a deudas no son consumo. */
+const ownSpend = (alias: string) =>
+  `CASE WHEN ${alias}.type = 'group' THEN MAX(0, ${alias}.amount - COALESCE((SELECT SUM(g.amount) FROM movements g WHERE g.group_id = ${alias}.id), 0)) ELSE ${alias}.amount END`;
+
 // ---------- Personas ----------
 
 export function listPeople(db: DB) {
@@ -133,8 +149,8 @@ export type PersonSummary = Person & {
 export function peopleSummary(db: DB) {
   return db.getAllAsync<PersonSummary>(
     `SELECT p.id, p.name, p.phone, p.photo,
-            COALESCE(SUM(CASE WHEN m.settled = 0 AND m.type = 'lent' THEN m.amount
-                              WHEN m.settled = 0 AND m.type = 'borrowed' THEN -m.amount ELSE 0 END), 0) AS balance,
+            COALESCE(SUM(CASE WHEN m.settled = 0 AND m.type = 'lent' THEN ${debtLeft('m')}
+                              WHEN m.settled = 0 AND m.type = 'borrowed' THEN -${debtLeft('m')} ELSE 0 END), 0) AS balance,
             COALESCE(SUM(CASE WHEN m.settled = 0 AND m.type IN ('lent', 'borrowed') THEN 1 ELSE 0 END), 0) AS pending_count,
             COUNT(m.id) AS total_count,
             MAX(m.date) AS last_date
@@ -148,6 +164,9 @@ export function peopleSummary(db: DB) {
 
 const MOVEMENT_SELECT = `
   SELECT m.*, c.name AS cat_name, c.icon AS cat_icon, c.color AS cat_color,
+         ${debtPaid('m')} AS paid,
+         COALESCE((SELECT SUM(g.amount) FROM movements g WHERE g.group_id = m.id), 0) AS group_parts,
+         d.type AS debt_type, d.concept AS debt_concept, d.amount AS debt_amount, gp.concept AS group_concept,
          p.name AS person_name, cp.card_id AS card_id, k.name AS card_name, k.color AS card_color,
          cp.installments AS installments, cp.installment_override AS installment_override,
          pk.name AS pocket_name,
@@ -157,7 +176,9 @@ const MOVEMENT_SELECT = `
   LEFT JOIN pockets pk ON pk.id = m.pocket_id
   LEFT JOIN people p ON p.id = m.person_id
   LEFT JOIN card_purchases cp ON cp.id = m.card_purchase_id
-  LEFT JOIN cards k ON k.id = cp.card_id`;
+  LEFT JOIN cards k ON k.id = cp.card_id
+  LEFT JOIN movements d ON d.id = m.debt_id
+  LEFT JOIN movements gp ON gp.id = m.group_id`;
 
 export type MovementFilter = {
   month?: string;
@@ -167,6 +188,10 @@ export type MovementFilter = {
   cardId?: number | null;
   pocketId?: number | null;
   search?: string;
+  /** Historial: las partes de un pago grupal se ven dentro del grupo, no como filas sueltas. */
+  hideGroupParts?: boolean;
+  debtId?: number | null;
+  groupId?: number | null;
   limit?: number;
 };
 
@@ -196,6 +221,15 @@ export function listMovements(db: DB, f: MovementFilter = {}) {
   if (f.pocketId) {
     where.push('m.pocket_id = ?');
     params.push(f.pocketId);
+  }
+  if (f.hideGroupParts) where.push('m.group_id IS NULL');
+  if (f.debtId) {
+    where.push('m.debt_id = ?');
+    params.push(f.debtId);
+  }
+  if (f.groupId) {
+    where.push('m.group_id = ?');
+    params.push(f.groupId);
   }
   if (f.search?.trim()) {
     where.push('(m.concept LIKE ? OR c.name LIKE ? OR p.name LIKE ? OR pk.name LIKE ?)');
@@ -252,48 +286,215 @@ async function upsertPurchase(
   return r.lastInsertRowId;
 }
 
+type DebtRow = { id: number; type: MovementType; amount: number; person_id: number | null; settled: number; paid: number };
+
+function getDebtRow(db: DB, id: number) {
+  return db.getFirstAsync<DebtRow>(`SELECT m.id, m.type, m.amount, m.person_id, m.settled, ${debtPaid('m')} AS paid FROM movements m WHERE m.id = ?`, id);
+}
+
+/**
+ * Valida el abono contra su deuda y devuelve la persona de la deuda. `excludeId` es el propio abono al editarlo
+ * (su monto anterior no cuenta para lo que falta).
+ */
+async function checkAbono(db: DB, input: MovementInput, excludeId?: number): Promise<number | null> {
+  const debt = await getDebtRow(db, input.debt_id!);
+  if (!debt || !isDebtType(debt.type)) throw new Error('La deuda no existe');
+  if (input.type !== abonoTypeFor(debt.type)) {
+    throw new Error(debt.type === 'lent' ? 'Un abono a lo que te deben es un ingreso' : 'Un abono a lo que debes es un gasto');
+  }
+  let paid = debt.paid;
+  if (excludeId) {
+    const prev = await db.getFirstAsync<{ amount: number; debt_id: number | null }>('SELECT amount, debt_id FROM movements WHERE id = ?', excludeId);
+    if (prev?.debt_id === debt.id) paid -= prev.amount;
+  }
+  const left = Math.max(0, debt.amount - paid);
+  if (input.amount > left) throw new Error(`El abono supera lo que falta de la deuda (${money(left)})`);
+  return debt.person_id;
+}
+
+/**
+ * Deja `settled` según los abonos: saldada si ya no falta nada. Si la deuda no tiene abonos y no se pide `force`,
+ * no se toca (puede haberse saldado a mano con "Marcar saldado").
+ */
+async function refreshDebtSettled(db: DB, debtId: number | null | undefined, force = true) {
+  if (!debtId) return;
+  const d = await getDebtRow(db, debtId);
+  if (!d || !isDebtType(d.type)) return;
+  if (!force && d.paid === 0) return;
+  const settled = d.paid >= d.amount ? 1 : 0;
+  if (settled === d.settled) return;
+  await db.runAsync(
+    'UPDATE movements SET settled = ?, settled_at = ?, updated_at = ? WHERE id = ?',
+    settled, settled ? nowStamp() : null, nowStamp(), debtId,
+  );
+}
+
 export async function createMovement(db: DB, input: MovementInput): Promise<number> {
   const stored = await Promise.all((input.newImages ?? []).map((u) => persistImage(u)));
   let id = 0;
   await db.withTransactionAsync(async () => {
-    const personId = input.person_name?.trim() ? await getOrCreatePerson(db, input.person_name, input.person_phone) : null;
-    const purchaseId = input.type === 'expense' ? await upsertPurchase(db, null, input) : null;
+    const debtPerson = input.debt_id ? await checkAbono(db, input) : null;
+    const personId = debtPerson ?? (input.person_name?.trim() ? await getOrCreatePerson(db, input.person_name, input.person_phone) : null);
+    const purchaseId = input.type === 'expense' && !input.debt_id ? await upsertPurchase(db, null, input) : null;
     const now = nowStamp();
+    const historical = !!input.debt_id && !!input.historical;
     const r = await db.runAsync(
-      `INSERT INTO movements (uid, type, amount, category_id, concept, person_id, date, card_purchase_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      uid(), input.type, input.amount, input.category_id, input.concept.trim(), personId, input.date, purchaseId, now, now,
+      `INSERT INTO movements (uid, type, amount, category_id, concept, person_id, date, card_purchase_id, due_date, debt_id,
+       settled, settled_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      uid(), input.type, input.amount, input.category_id, input.concept.trim(), personId, input.date, purchaseId,
+      isDebtType(input.type) ? input.due_date || null : null, input.debt_id ?? null,
+      historical ? 1 : 0, historical ? now : null, now, now,
     );
     id = r.lastInsertRowId;
     await insertAttachments(db, id, stored);
+    await refreshDebtSettled(db, input.debt_id);
   });
   return id;
 }
 
-export async function updateMovement(db: DB, id: number, input: MovementInput, removedAttachmentIds: number[] = []) {
-  const current = await db.getFirstAsync<{ card_purchase_id: number | null }>(
-    'SELECT card_purchase_id FROM movements WHERE id = ?',
-    id,
+export type AbonoInput = {
+  debt_id: number;
+  amount: number;
+  date: string;
+  concept?: string;
+  /** Ya estaba en la cuenta (no suma al saldo libre). */
+  historical?: boolean;
+  newImages?: string[];
+  /** "Designar a un bolsillo": además del abono, aparta el mismo valor en este bolsillo (pocket_in desde la cuenta). */
+  designatePocketId?: number | null;
+};
+
+/**
+ * Registra un abono (pago parcial o total) contra una deuda. Es la misma función para el botón "Abonar" y para el
+ * selector "Abonar a una deuda" del formulario de movimiento.
+ */
+export async function registerAbono(db: DB, input: AbonoInput): Promise<number> {
+  const debt = await getMovement(db, input.debt_id);
+  if (!debt || !isDebtType(debt.type)) throw new Error('La deuda no existe');
+  const label = debt.concept || (debt.type === 'lent' ? 'Préstamo' : 'Deuda');
+  const id = await createMovement(db, {
+    type: abonoTypeFor(debt.type),
+    amount: input.amount,
+    category_id: null,
+    concept: input.concept?.trim() || `Abono: ${label}`,
+    date: input.date,
+    debt_id: debt.id,
+    historical: input.historical,
+    newImages: input.newImages,
+  });
+  if (input.designatePocketId) {
+    await createPocketMove(db, {
+      pocket_id: input.designatePocketId,
+      type: 'pocket_in',
+      amount: input.amount,
+      concept: `Designado: abono de ${debt.person_name ?? label}`,
+      date: input.date,
+      external: false,
+    });
+  }
+  return id;
+}
+
+/** Deudas abiertas (lent/borrowed sin saldar y con algo por pagar), opcionalmente de una persona. */
+export async function openDebts(db: DB, personId?: number | null) {
+  const rows = await db.getAllAsync<Movement>(
+    `${MOVEMENT_SELECT} WHERE m.type IN ('lent', 'borrowed') AND m.settled = 0 ${personId ? 'AND m.person_id = ?' : ''}
+     ORDER BY m.due_date IS NULL, m.due_date, m.date, m.id`,
+    personId ? [personId] : [],
   );
-  if (!current) throw new Error('El movimiento no existe');
+  return rows.filter((m) => m.amount - m.paid > 0);
+}
+
+export type GroupPart = { person_name: string; person_phone?: string | null; amount: number; due_date?: string | null };
+
+export type GroupInput = {
+  amount: number;
+  category_id: number | null;
+  concept: string;
+  date: string;
+  newImages?: string[];
+  /** Partes de los demás: cada una queda como un lent a esa persona dentro del grupo. Lo que sobra es mi parte. */
+  parts: GroupPart[];
+};
+
+function checkGroup(input: GroupInput) {
+  if (!input.parts.length) throw new Error('Agrega al menos una persona al reparto');
+  const names = new Set<string>();
+  for (const p of input.parts) {
+    if (!p.person_name.trim()) throw new Error('Falta el nombre de una persona');
+    if (!(p.amount > 0)) throw new Error(`Falta la parte de ${p.person_name}`);
+    const k = p.person_name.trim().toLowerCase();
+    if (names.has(k)) throw new Error(`${p.person_name} está dos veces en el reparto`);
+    names.add(k);
+  }
+  const sum = input.parts.reduce((s, p) => s + p.amount, 0);
+  if (sum > input.amount) throw new Error('Las partes suman más que el total');
+}
+
+/** Pago grupal: yo pago toda la cuenta y cada parte de los demás queda como "me debe" vinculada al grupo. */
+export async function createGroupPayment(db: DB, input: GroupInput): Promise<number> {
+  checkGroup(input);
+  const stored = await Promise.all((input.newImages ?? []).map((u) => persistImage(u)));
+  let id = 0;
+  await db.withTransactionAsync(async () => {
+    const now = nowStamp();
+    const r = await db.runAsync(
+      `INSERT INTO movements (uid, type, amount, category_id, concept, date, created_at, updated_at)
+       VALUES (?, 'group', ?, ?, ?, ?, ?, ?)`,
+      uid(), input.amount, input.category_id, input.concept.trim(), input.date, now, now,
+    );
+    id = r.lastInsertRowId;
+    await insertAttachments(db, id, stored);
+    for (const p of input.parts) await insertGroupPart(db, id, input, p);
+  });
+  return id;
+}
+
+async function insertGroupPart(db: DB, groupId: number, input: GroupInput, p: GroupPart) {
+  const personId = await getOrCreatePerson(db, p.person_name, p.person_phone);
+  const now = nowStamp();
+  await db.runAsync(
+    `INSERT INTO movements (uid, type, amount, category_id, concept, person_id, date, due_date, group_id, created_at, updated_at)
+     VALUES (?, 'lent', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    uid(), p.amount, input.category_id, groupPartConcept(input.concept), personId, input.date, p.due_date || null, groupId, now, now,
+  );
+}
+
+const groupPartConcept = (concept: string) => (concept.trim() ? `Parte de ${concept.trim()}` : 'Parte del pago grupal');
+
+export async function updateGroupPayment(db: DB, id: number, input: GroupInput, removedAttachmentIds: number[] = []) {
+  checkGroup(input);
   const stored = await Promise.all((input.newImages ?? []).map((u) => persistImage(u)));
   const removed: Attachment[] = [];
   await db.withTransactionAsync(async () => {
-    const personId = input.person_name?.trim() ? await getOrCreatePerson(db, input.person_name, input.person_phone) : null;
-    let purchaseId = current.card_purchase_id;
-    if (input.type === 'expense' && input.card) {
-      purchaseId = await upsertPurchase(db, purchaseId, input);
-    } else if (purchaseId) {
-      // Ya no es compra con tarjeta: soltar la referencia antes de borrar (el FK borra en cascada).
-      await db.runAsync('UPDATE movements SET card_purchase_id = NULL WHERE id = ?', id);
-      await db.runAsync('DELETE FROM card_purchases WHERE id = ?', purchaseId);
-      purchaseId = null;
-    }
     await db.runAsync(
-      `UPDATE movements SET type = ?, amount = ?, category_id = ?, concept = ?, person_id = ?, date = ?,
-       card_purchase_id = ?, updated_at = ? WHERE id = ?`,
-      input.type, input.amount, input.category_id, input.concept.trim(), personId, input.date, purchaseId, nowStamp(), id,
+      'UPDATE movements SET amount = ?, category_id = ?, concept = ?, date = ?, updated_at = ? WHERE id = ? AND type = ?',
+      input.amount, input.category_id, input.concept.trim(), input.date, nowStamp(), id, 'group',
     );
+    const current = await db.getAllAsync<{ id: number; person_name: string; paid: number }>(
+      `SELECT m.id, p.name AS person_name, ${debtPaid('m')} AS paid FROM movements m JOIN people p ON p.id = m.person_id WHERE m.group_id = ?`,
+      id,
+    );
+    const byName = new Map(current.map((c) => [c.person_name.toLowerCase(), c]));
+    for (const p of input.parts) {
+      const cur = byName.get(p.person_name.trim().toLowerCase());
+      if (!cur) {
+        await insertGroupPart(db, id, input, p);
+        continue;
+      }
+      byName.delete(p.person_name.trim().toLowerCase());
+      if (p.amount < cur.paid) throw new Error(`${cur.person_name} ya devolvió más que su nueva parte`);
+      await db.runAsync(
+        'UPDATE movements SET amount = ?, category_id = ?, concept = ?, date = ?, due_date = ?, updated_at = ? WHERE id = ?',
+        p.amount, input.category_id, groupPartConcept(input.concept), input.date, p.due_date || null, nowStamp(), cur.id,
+      );
+      await refreshDebtSettled(db, cur.id, false);
+    }
+    for (const gone of byName.values()) {
+      if (gone.paid > 0) throw new Error(`${gone.person_name} ya abonó a su parte: no se puede quitar del reparto`);
+      await db.runAsync('DELETE FROM movements WHERE id = ?', gone.id);
+    }
     for (const aid of removedAttachmentIds) {
       const a = await db.getFirstAsync<Attachment>('SELECT * FROM attachments WHERE id = ? AND movement_id = ?', aid, id);
       if (a) {
@@ -306,12 +507,67 @@ export async function updateMovement(db: DB, id: number, input: MovementInput, r
   removed.forEach((a) => deleteImage(a.uri));
 }
 
+export async function updateMovement(db: DB, id: number, input: MovementInput, removedAttachmentIds: number[] = []) {
+  const current = await db.getFirstAsync<{ card_purchase_id: number | null; type: MovementType; debt_id: number | null; paid: number }>(
+    `SELECT m.card_purchase_id, m.type, m.debt_id, ${debtPaid('m')} AS paid FROM movements m WHERE m.id = ?`,
+    id,
+  );
+  if (!current) throw new Error('El movimiento no existe');
+  if (current.type === 'group') throw new Error('Un pago grupal se edita desde su detalle');
+  if (current.paid > 0 && input.type !== current.type) throw new Error('Esta deuda tiene abonos: no se puede cambiar el tipo');
+  const stored = await Promise.all((input.newImages ?? []).map((u) => persistImage(u)));
+  const removed: Attachment[] = [];
+  await db.withTransactionAsync(async () => {
+    const debtPerson = input.debt_id ? await checkAbono(db, input, id) : null;
+    const personId = debtPerson ?? (input.person_name?.trim() ? await getOrCreatePerson(db, input.person_name, input.person_phone) : null);
+    let purchaseId = current.card_purchase_id;
+    if (input.type === 'expense' && input.card && !input.debt_id) {
+      purchaseId = await upsertPurchase(db, purchaseId, input);
+    } else if (purchaseId) {
+      // Ya no es compra con tarjeta: soltar la referencia antes de borrar (el FK borra en cascada).
+      await db.runAsync('UPDATE movements SET card_purchase_id = NULL WHERE id = ?', id);
+      await db.runAsync('DELETE FROM card_purchases WHERE id = ?', purchaseId);
+      purchaseId = null;
+    }
+    await db.runAsync(
+      `UPDATE movements SET type = ?, amount = ?, category_id = ?, concept = ?, person_id = ?, date = ?,
+       card_purchase_id = ?, due_date = ?, debt_id = ?, updated_at = ? WHERE id = ?`,
+      input.type, input.amount, input.category_id, input.concept.trim(), personId, input.date, purchaseId,
+      isDebtType(input.type) ? input.due_date || null : null, input.debt_id ?? null, nowStamp(), id,
+    );
+    // Abono: recalcular la deuda anterior y la nueva. Deuda: si tiene abonos, un monto nuevo puede saldarla o reabrirla.
+    if (current.debt_id && current.debt_id !== input.debt_id) await refreshDebtSettled(db, current.debt_id);
+    await refreshDebtSettled(db, input.debt_id);
+    if (isDebtType(input.type)) await refreshDebtSettled(db, id, false);
+    for (const aid of removedAttachmentIds) {
+      const a = await db.getFirstAsync<Attachment>('SELECT * FROM attachments WHERE id = ? AND movement_id = ?', aid, id);
+      if (a) {
+        removed.push(a);
+        await db.runAsync('DELETE FROM attachments WHERE id = ?', aid);
+      }
+    }
+    await insertAttachments(db, id, stored);
+  });
+  removed.forEach((a) => deleteImage(a.uri));
+}
+
+/**
+ * Borra un movimiento. Si es una deuda, sus abonos históricos se borran con ella y los que pasaron por la cuenta
+ * quedan como ingreso/gasto suelto (debt_id ON DELETE SET NULL). Un pago grupal borra sus partes.
+ */
 export async function deleteMovement(db: DB, id: number) {
   const atts = await listAttachments(db, id);
-  const m = await db.getFirstAsync<{ card_purchase_id: number | null }>('SELECT card_purchase_id FROM movements WHERE id = ?', id);
+  const m = await db.getFirstAsync<{ card_purchase_id: number | null; debt_id: number | null }>(
+    'SELECT card_purchase_id, debt_id FROM movements WHERE id = ?',
+    id,
+  );
   await db.withTransactionAsync(async () => {
+    const debts = [id, ...(await db.getAllAsync<{ id: number }>('SELECT id FROM movements WHERE group_id = ?', id)).map((r) => r.id)];
+    for (const d of debts) await db.runAsync('DELETE FROM movements WHERE debt_id = ? AND settled = 1', d);
+    await db.runAsync('DELETE FROM movements WHERE group_id = ?', id);
     await db.runAsync('DELETE FROM movements WHERE id = ?', id);
     if (m?.card_purchase_id) await db.runAsync('DELETE FROM card_purchases WHERE id = ?', m.card_purchase_id);
+    await refreshDebtSettled(db, m?.debt_id);
   });
   atts.forEach((a) => deleteImage(a.uri));
 }
@@ -354,8 +610,8 @@ export async function monthTotals(db: DB, month: string) {
     count: number;
   }>(
     `SELECT
-       SUM(CASE WHEN m.type = 'income' THEN m.amount END) AS income,
-       SUM(CASE WHEN m.type = 'expense' AND m.card_purchase_id IS NULL THEN m.amount END) AS expense_cash,
+       SUM(CASE WHEN m.type = 'income' AND ${inAccount('m')} THEN m.amount END) AS income,
+       SUM(CASE WHEN m.type IN ('expense', 'group') AND m.card_purchase_id IS NULL AND ${inAccount('m')} THEN m.amount END) AS expense_cash,
        SUM(CASE WHEN m.type = 'expense' AND m.card_purchase_id IS NOT NULL THEN m.amount END) AS expense_card,
        SUM(CASE WHEN m.type = 'lent' THEN m.amount END) AS lent,
        SUM(CASE WHEN m.settled = 0 AND m.type = 'pocket_in' THEN m.amount
@@ -385,9 +641,9 @@ export function spendingByCategory(db: DB, month: string) {
   return db.getAllAsync<CategoryTotal>(
     `SELECT m.category_id, COALESCE(c.name, 'Sin categoría') AS name, COALESCE(c.icon, 'help-circle') AS icon,
             COALESCE(c.color, '#94A3B8') AS color, c.budget AS budget,
-            SUM(m.amount) AS total, COUNT(*) AS count
+            SUM(${ownSpend('m')}) AS total, COUNT(*) AS count
      FROM movements m LEFT JOIN categories c ON c.id = m.category_id
-     WHERE m.type = 'expense' AND substr(m.date, 1, 7) = ?
+     WHERE m.type IN ('expense', 'group') AND m.debt_id IS NULL AND substr(m.date, 1, 7) = ?
      GROUP BY m.category_id ORDER BY total DESC`,
     month,
   );
@@ -396,8 +652,8 @@ export function spendingByCategory(db: DB, month: string) {
 /** Gasto total por mes para los últimos `n` meses terminando en `month`. */
 export function monthlyExpenseSeries(db: DB, fromMonth: string, toMonth: string) {
   return db.getAllAsync<{ month: string; total: number }>(
-    `SELECT substr(date, 1, 7) AS month, SUM(amount) AS total FROM movements
-     WHERE type = 'expense' AND substr(date, 1, 7) BETWEEN ? AND ?
+    `SELECT substr(m.date, 1, 7) AS month, SUM(${ownSpend('m')}) AS total FROM movements m
+     WHERE m.type IN ('expense', 'group') AND m.debt_id IS NULL AND substr(m.date, 1, 7) BETWEEN ? AND ?
      GROUP BY month ORDER BY month`,
     fromMonth,
     toMonth,
@@ -410,7 +666,7 @@ export type PersonBalance = { person_id: number; name: string; balance: number; 
 export function debtBalances(db: DB) {
   return db.getAllAsync<PersonBalance>(
     `SELECT p.id AS person_id, p.name,
-            SUM(CASE WHEN m.type = 'lent' THEN m.amount ELSE -m.amount END) AS balance,
+            SUM(CASE WHEN m.type = 'lent' THEN ${debtLeft('m')} ELSE -${debtLeft('m')} END) AS balance,
             COUNT(*) AS count
      FROM movements m JOIN people p ON p.id = m.person_id
      WHERE m.type IN ('lent', 'borrowed') AND m.settled = 0
@@ -681,11 +937,11 @@ export async function updatePocketMove(db: DB, id: number, input: PocketMoveInpu
 export async function accountTotals(db: DB) {
   const r = await db.getFirstAsync<{ income: number | null; expense_cash: number | null; pocket_in: number | null; pocket_out: number | null }>(
     `SELECT
-       SUM(CASE WHEN type = 'income' THEN amount END) AS income,
-       SUM(CASE WHEN type = 'expense' AND card_purchase_id IS NULL THEN amount END) AS expense_cash,
-       SUM(CASE WHEN type = 'pocket_in' AND settled = 0 THEN amount END) AS pocket_in,
-       SUM(CASE WHEN type = 'pocket_out' AND settled = 0 THEN amount END) AS pocket_out
-     FROM movements`,
+       SUM(CASE WHEN m.type = 'income' AND ${inAccount('m')} THEN m.amount END) AS income,
+       SUM(CASE WHEN m.type IN ('expense', 'group') AND m.card_purchase_id IS NULL AND ${inAccount('m')} THEN m.amount END) AS expense_cash,
+       SUM(CASE WHEN m.type = 'pocket_in' AND m.settled = 0 THEN m.amount END) AS pocket_in,
+       SUM(CASE WHEN m.type = 'pocket_out' AND m.settled = 0 THEN m.amount END) AS pocket_out
+     FROM movements m`,
   );
   return {
     income: r?.income ?? 0,

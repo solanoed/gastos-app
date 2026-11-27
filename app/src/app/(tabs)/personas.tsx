@@ -3,6 +3,7 @@ import { useSQLiteContext } from 'expo-sqlite';
 import { useState } from 'react';
 import { Alert, Pressable, View } from 'react-native';
 
+import { GroupForm } from '@/components/group-form';
 import { Avatar, Button, Card, Divider, Empty, Field, Icon, Input, Row, Screen, Segmented, Sheet, StatTile, Txt } from '@/components/ui';
 import { getOrCreatePerson, peopleSummary } from '@/db/repo';
 import { useBump, useData } from '@/hooks/use-data';
@@ -18,6 +19,7 @@ export default function Personas() {
   const bump = useBump();
   const [filter, setFilter] = useState<Filter>('pending');
   const [newOpen, setNewOpen] = useState(false);
+  const [groupOpen, setGroupOpen] = useState(false);
   const { data } = useData((d) => peopleSummary(d), []);
 
   if (!data) return <Screen>{null}</Screen>;
@@ -39,10 +41,21 @@ export default function Personas() {
         <StatTile label="Te deben" value={moneyShort(owedToMe)} color={t.info} sub={`${data.filter((p) => p.balance > 0).length} personas`} />
         <StatTile label="Debes" value={moneyShort(iOwe)} color={t.warning} sub={`${data.filter((p) => p.balance < 0).length} personas`} />
       </Row>
+      <Card onPress={() => router.push('/deudas')} style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <Icon name="hand-coin-outline" color={t.primary} />
+        <View style={{ flex: 1 }}>
+          <Txt bold>Deudas</Txt>
+          <Txt variant="caption" muted>
+            Me deben y Debo, vencimientos, abonos y pagos grupales
+          </Txt>
+        </View>
+        <Icon name="chevron-right" color={t.textSecondary} />
+      </Card>
       <Row>
         <Button title="Desde contactos" icon="account-box-outline" variant="secondary" onPress={addFromContacts} style={{ flex: 1 }} />
         <Button title="Nueva" icon="account-plus" variant="secondary" onPress={() => setNewOpen(true)} style={{ flex: 1 }} />
       </Row>
+      <Button title="Pago grupal" icon="account-group" variant="secondary" onPress={() => setGroupOpen(true)} />
       <Segmented
         options={[
           { value: 'pending', label: 'Con saldo pendiente' },
@@ -95,6 +108,11 @@ export default function Personas() {
       )}
 
       <NewPersonSheet visible={newOpen} onClose={() => setNewOpen(false)} />
+      <GroupForm
+        visible={groupOpen}
+        onClose={() => setGroupOpen(false)}
+        onSaved={(id) => router.push({ pathname: '/movimiento/[id]', params: { id: String(id) } })}
+      />
     </Screen>
   );
 }

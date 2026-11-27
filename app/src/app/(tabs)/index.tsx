@@ -12,6 +12,7 @@ import {
   listRecurring,
   monthlyExpenseSeries,
   monthTotals,
+  openDebts,
   spendingByCategory,
 } from '@/db/repo';
 import { useData } from '@/hooks/use-data';
@@ -19,6 +20,7 @@ import { useInboxCount } from '@/hooks/use-inbox-count';
 import { useTheme } from '@/hooks/use-theme';
 import { monthAvailable } from '@/lib/finance';
 import { addMonths, currentMonth, daysInMonth, money, moneyShort, monthLabel, monthShort } from '@/lib/format';
+import { debtLabel, debtLeft, dueSoon } from '@/lib/debts';
 import { pocketPlans } from '@/lib/pockets';
 
 export default function Dashboard() {
@@ -53,7 +55,7 @@ export default function Dashboard() {
   const { data } = useData(
     async (db) => {
       const from = addMonths(month, -5);
-      const [totals, byCat, recurring, cardPay, debts, series, cards, pockets] = await Promise.all([
+      const [totals, byCat, recurring, cardPay, debts, series, cards, pockets, open] = await Promise.all([
         monthTotals(db, month),
         spendingByCategory(db, month),
         listRecurring(db, month),
@@ -62,17 +64,18 @@ export default function Dashboard() {
         monthlyExpenseSeries(db, from, month),
         listCards(db),
         listPockets(db),
+        openDebts(db),
       ]);
       const pocketAlerts = (await pocketPlans(db, pockets)).filter((x) => x.plan.short);
       const cardsDue = await Promise.all(cards.map(async (c) => ({ card: c, amount: await cardPaymentsForMonth(db, month, c.id) })));
-      return { totals, byCat, recurring, cardPay, debts, series, from, cardsDue, pocketAlerts };
+      return { totals, byCat, recurring, cardPay, debts, series, from, cardsDue, pocketAlerts, dueDebts: dueSoon(open) };
     },
     [month],
   );
 
   if (!data) return <Screen>{null}</Screen>;
 
-  const { totals, byCat, recurring, cardPay, debts, series, from, cardsDue, pocketAlerts } = data;
+  const { totals, byCat, recurring, cardPay, debts, series, from, cardsDue, pocketAlerts, dueDebts } = data;
   const incomePlan = recurring.filter((r) => r.kind === 'income').reduce((s, r) => s + r.amount, 0);
   const fixed = recurring.filter((r) => r.kind === 'fixed');
   const savings = recurring.filter((r) => r.kind === 'saving');
@@ -158,6 +161,7 @@ export default function Dashboard() {
                     <Txt style={{ flex: 1 }}>
                       Mueve {money(plan.toMove)} a {pocket.name}
                       {plan.obligation ? <Txt muted> · {plan.obligation.daysLeft <= 0 ? 'vence ya' : `vence en ${plan.obligation.daysLeft} d`}</Txt> : null}
+                      {plan.fromDebts ? <Txt variant="caption" muted>{`\n${plan.fromDebts}`}</Txt> : null}
                     </Txt>
                   </Row>
                   <Icon name="chevron-right" size={18} color={t.textSecondary} />
@@ -285,11 +289,32 @@ export default function Dashboard() {
         </>
       ) : null}
 
-      <SectionTitle title="Me deben / Debo" action="Ver personas" onAction={() => router.push('/personas')} />
+      <SectionTitle title="Deudas" action="Ver deudas" onAction={() => router.push('/deudas')} />
+      {dueDebts.length ? (
+        <Card onPress={() => router.push('/deudas')}>
+          <Txt variant="small" bold muted>
+            Por vencer / Vencidas
+          </Txt>
+          {dueDebts.slice(0, 5).map((d) => (
+            <Row key={d.id} between>
+              <Row style={{ flex: 1 }}>
+                <Icon name={d.due.overdue ? 'alert-circle' : 'calendar-clock'} size={18} color={d.due.overdue ? t.danger : t.warning} />
+                <Txt numberOfLines={1} style={{ flex: 1 }}>
+                  {d.type === 'lent' ? d.person_name : `A ${d.person_name}`} · {debtLabel(d)}
+                  <Txt variant="caption" color={d.due.overdue ? t.danger : t.warning}> · {d.due.label}</Txt>
+                </Txt>
+              </Row>
+              <Txt bold color={d.type === 'lent' ? t.info : t.warning}>
+                {money(debtLeft(d))}
+              </Txt>
+            </Row>
+          ))}
+        </Card>
+      ) : null}
       <Row>
-        <Card style={{ flex: 1 }} onPress={() => router.push('/personas')}>
+        <Card style={{ flex: 1 }} onPress={() => router.push('/deudas')}>
           <Txt variant="caption" muted>
-            Te deben
+            Me deben
           </Txt>
           <Txt variant="h2" color={t.info}>
             {money(owedToMe)}
@@ -298,7 +323,7 @@ export default function Dashboard() {
             {debts.filter((d) => d.balance > 0).map((d) => d.name).join(', ') || 'Nadie'}
           </Txt>
         </Card>
-        <Card style={{ flex: 1 }} onPress={() => router.push('/personas')}>
+        <Card style={{ flex: 1 }} onPress={() => router.push('/deudas')}>
           <Txt variant="caption" muted>
             Debes
           </Txt>

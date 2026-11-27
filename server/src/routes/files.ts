@@ -7,7 +7,7 @@ import type { FastifyInstance } from 'fastify';
 import { config } from '../config.js';
 
 // Nombres generados por la app: <uuid>.<ext>
-const NAME_RE = /^[a-f0-9-]{36}\.(jpg|jpeg|png|webp|heic|gif)$/i;
+const NAME_RE = /^[a-f0-9-]{36}\.(jpg|jpeg|png|webp|heic|gif|pdf)$/i;
 const MIME: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -15,6 +15,7 @@ const MIME: Record<string, string> = {
   webp: 'image/webp',
   heic: 'image/heic',
   gif: 'image/gif',
+  pdf: 'application/pdf',
 };
 
 function userDir(userId: number) {

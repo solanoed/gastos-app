@@ -3,10 +3,10 @@
 
 import type { SQLiteDatabase } from 'expo-sqlite';
 
-import { cardPaymentsForMonth, cardPaymentsForMonths, getCard, listCards, listRecurring, pocketPaymentsBetween } from '@/db/repo';
+import { cardPaymentsForMonth, cardPaymentsForMonths, debtBalances, getCard, listCards, listRecurring, pocketPaymentsBetween } from '@/db/repo';
 import type { Pocket } from '@/db/types';
 
-import { addMonths, daysInMonth, parseDateKey, toDateKey, toMonthKey, todayKey } from './format';
+import { addMonths, daysInMonth, money, parseDateKey, toDateKey, toMonthKey, todayKey } from './format';
 
 export type Obligation = {
   kind: 'card' | 'recurring';
@@ -42,6 +42,8 @@ export type PocketPlan = {
   urgent: boolean;
   /** Progreso hacia la meta (0..1) o null si no tiene meta. */
   goalProgress: number | null;
+  /** Si falta plata: de dónde podría venir, según lo pendiente en "Me deben" (ej. "Ricardo te debe $5.100.000"). */
+  fromDebts?: string | null;
 };
 
 const URGENT_DAYS = 7;
@@ -157,9 +159,21 @@ export function planFor(pocket: Pocket, obligation: Obligation | null): PocketPl
   };
 }
 
+/** Texto con quién debe plata (máx. 2 personas), para sugerir de dónde cubrir un bolsillo corto. Solo texto. */
+export function owedHint(balances: { name: string; balance: number }[]): string | null {
+  const owed = balances.filter((b) => b.balance > 0).sort((a, b) => b.balance - a.balance);
+  if (!owed.length) return null;
+  const text = owed.slice(0, 2).map((b) => `${b.name} te debe ${money(b.balance)}`).join(' · ');
+  return owed.length > 2 ? `${text} · y ${owed.length - 2} más` : text;
+}
+
 export async function pocketPlans(db: SQLiteDatabase, pockets: Pocket[], today = todayKey()) {
-  const obs = await Promise.all(pockets.map((p) => pocketObligation(db, p, today)));
-  return pockets.map((p, i) => ({ pocket: p, plan: planFor(p, obs[i]) }));
+  const [obs, balances] = await Promise.all([Promise.all(pockets.map((p) => pocketObligation(db, p, today))), debtBalances(db)]);
+  const hint = owedHint(balances);
+  return pockets.map((p, i) => {
+    const plan = planFor(p, obs[i]);
+    return { pocket: p, plan: { ...plan, fromDebts: plan.short ? hint : null } };
+  });
 }
 
 function pseudoPocket(fields: Partial<Pocket>): Pocket {

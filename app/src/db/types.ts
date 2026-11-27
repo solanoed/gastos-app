@@ -1,4 +1,4 @@
-export type MovementType = 'expense' | 'income' | 'lent' | 'borrowed' | 'pocket_in' | 'pocket_out';
+export type MovementType = 'expense' | 'income' | 'lent' | 'borrowed' | 'pocket_in' | 'pocket_out' | 'group';
 export type CategoryKind = 'expense' | 'income';
 export type RecurringKind = 'income' | 'fixed' | 'saving';
 
@@ -9,6 +9,24 @@ export const MOVEMENT_TYPE_LABEL: Record<MovementType, string> = {
   borrowed: 'Yo debo',
   pocket_in: 'A bolsillo',
   pocket_out: 'Desde bolsillo',
+  group: 'Pago grupal',
+};
+
+export function isDebtType(t: MovementType): t is 'lent' | 'borrowed' {
+  return t === 'lent' || t === 'borrowed';
+}
+
+/** Tipo del abono a una deuda: me pagan un lent (income) o yo pago un borrowed (expense). */
+export function abonoTypeFor(debtType: 'lent' | 'borrowed'): 'income' | 'expense' {
+  return debtType === 'lent' ? 'income' : 'expense';
+}
+
+export type DebtStatus = 'pendiente' | 'parcial' | 'pagada';
+
+export const DEBT_STATUS_LABEL: Record<DebtStatus, string> = {
+  pendiente: 'Pendiente',
+  parcial: 'Parcial',
+  pagada: 'Pagada',
 };
 
 export const POCKET_TYPES: MovementType[] = ['pocket_in', 'pocket_out'];
@@ -47,8 +65,25 @@ export type Movement = {
    * saldo inicial (pocket_in) o pago de una obligación (pocket_out). No tocan el saldo libre.
    */
   pocket_id: number | null;
+  /** Solo lent/borrowed: vencimiento opcional (YYYY-MM-DD). */
+  due_date: string | null;
+  /**
+   * Abono: income/expense que paga parte de la deuda `debt_id` (un lent o borrowed). Con `settled = 1` es un abono
+   * histórico (ya estaba en la cuenta): baja la deuda pero no toca el saldo libre ni los totales del mes.
+   */
+  debt_id: number | null;
+  /** Parte de un pago grupal: lent a una persona dentro del movimiento `group` con este id. */
+  group_id: number | null;
   created_at: string;
   // joins
+  /** Lent/borrowed: suma de sus abonos. */
+  paid: number;
+  /** Group: suma de las partes de los demás (lo que no es mi parte). */
+  group_parts: number;
+  debt_type: MovementType | null;
+  debt_concept: string | null;
+  debt_amount: number | null;
+  group_concept: string | null;
   pocket_name: string | null;
   cat_name: string | null;
   cat_icon: string | null;
@@ -133,6 +168,12 @@ export type MovementInput = {
   date: string; // YYYY-MM-DD
   /** URIs nuevos (del picker) a copiar; los ya guardados se pasan en keepAttachments. */
   newImages?: string[];
+  /** Lent/borrowed: vencimiento opcional. */
+  due_date?: string | null;
+  /** Abono a esta deuda (income para un lent, expense para un borrowed). La persona sale de la deuda. */
+  debt_id?: number | null;
+  /** Abono histórico: ya estaba en la cuenta, no suma al saldo libre. */
+  historical?: boolean;
   /** Compra con tarjeta a cuotas. */
   card?: { card_id: number; installments: number; installment_override?: number | null } | null;
 };
